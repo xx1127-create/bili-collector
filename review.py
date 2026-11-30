@@ -36,19 +36,24 @@ RES_MIN = 720     # 清晰度：画面短边低于 720 像素算低于 720P
 RES_SAMPLE = 10   # 每个频道抽查最新的几个视频的清晰度
 RULE_TYPES = ("title_ratio", "name_contains", "number")
 
-DEFAULT_RULES = {
-    "unrelated_on": True, "domestic_on": True, "jianbao_on": True, "fans_on": True, "min_videos_on": True,
-    "unrelated_max": 33.3,      # 百分比
-    "domestic_max": 33.3,
-    "jianbao_max": 33.3,
-    "fans_max": 1000000,
-    "min_videos": 10,
+# 规则按主类别分开：每个主类别一套（sets），词库（word_lists）大家共用
+DEFAULT_SET = {
+    "unrelated_on": True, "unrelated_max": 33.3,  # 规则 1：跟这个类别无关的视频超过多少 % 筛掉
+    "related": [],                                # 规则 1：标题含这些词表里的词算「相关」
+    "fans_on": True, "fans_max": 1000000,         # 规则 2：粉丝太多的筛掉
+    "min_videos_on": True, "min_videos": 10,      # 规则 3：视频太少的先待定
     "custom_rules": [],
-    "domestic_scope": "科技",   # 规则 2 只对这个一级类别生效
-    "jianbao_scope": "考古",    # 规则 3 只对这个一级类别生效
-    "domestic_list": "guochan",  # 规则 2 用的词表
-    "jianbao_list": "jianbao",   # 规则 3 用的词表
-    "related": {"科技": ["keji"], "考古": ["kaogu"]},  # 规则 1：每个一级类别，哪些词表算「相关」
+}
+DEFAULT_RULES = {
+    "version": 2,
+    "sets": {
+        "科技": {**DEFAULT_SET, "related": ["keji", "guochan"], "custom_rules": [
+            {"id": "guochan", "enabled": True, "label": "国产品牌视频多", "type": "title_ratio",
+             "lists": ["guochan"], "words": "", "op": ">", "value": 33.3, "field": "fans"}]},
+        "考古": {**DEFAULT_SET, "related": ["kaogu"], "custom_rules": [
+            {"id": "jianbao", "enabled": True, "label": "鉴宝视频多", "type": "title_ratio",
+             "lists": ["jianbao"], "words": "", "op": ">", "value": 33.3, "field": "fans"}]},
+    },
     "word_lists": [
         {"id": "keji", "name": "科技相关词", "words":
             "科技 数码 评测 测评 开箱 拆解 芯片 处理器 CPU GPU 显卡 电脑 笔记本 主机 装机 手机 平板 "
@@ -74,7 +79,7 @@ DEFAULT_RULES = {
         {"id": "jianbao", "name": "鉴宝", "words":
             "鉴宝 鉴定 古董 古玩 收藏品 藏品 捡漏 文玩 拍卖 估价 值多少钱 值钱 真假 赝品 仿品 "
             "开门老 老物件 盘玩 银元 钱币 古钱币 寻宝 鬼市 潘家园 和田玉 翡翠 包浆 宝贝"},
-    ],
+    ]
 }
 
 SCHEMA = """
@@ -157,51 +162,85 @@ class Reviewer:
 
     # ---------- 规则 ----------
     @staticmethod
-    def normalize(saved):
-        """旧格式（词直接写在规则里：related_words / domestic_words / jianbao_words / 自定义规则的 words）
-        转成词库格式。新格式原样返回。"""
+    def normalize(saved, tops=()):
+        """把各种旧格式转成现在的「每个主类别一套规则」格式，新格式原样返回（补齐缺的字段）。
+        - 最早：词直接写在规则里（related_words / domestic_words / jianbao_words）
+        - 后来：词库 + 一套全局规则（规则 2 国产品牌、规则 3 鉴宝只对一个类别生效，自定义规则带 scope）
+        旧的全局数值（无关占比、粉丝上限、最少视频数）每个类别都用同一个；规则 2、3 变成那个类别的自定义规则；
+        自定义规则 scope 是哪个类别就放进哪个类别，「全部类别」的每个类别都放一份。转换后筛选结果不变。"""
         s = copy.deepcopy(saved)
-        old_related = s.pop("related_words", None)
-        old_dom, old_jb = s.pop("domestic_words", None), s.pop("jianbao_words", None)
-        if "word_lists" not in s:
-            lists = {wl["id"]: wl for wl in copy.deepcopy(DEFAULT_RULES["word_lists"])}
-            related = copy.deepcopy(DEFAULT_RULES["related"])
-            if old_dom is not None:
-                lists["guochan"]["words"] = old_dom
-            if old_jb is not None:
-                lists["jianbao"]["words"] = old_jb
-            for top, ws in (old_related or {}).items():
-                lid = (related.get(top) or [None])[0]
-                if lid in lists:
-                    lists[lid]["words"] = ws
-                elif words(ws):
-                    lid = uuid.uuid4().hex[:6]
-                    lists[lid] = {"id": lid, "name": f"{top}相关词", "words": ws}
-                    related[top] = [lid]
-            s["word_lists"] = list(lists.values())
-            s.setdefault("related", related)
-        for c in s.get("custom_rules", []):
-            c.setdefault("lists", [])
-        return s
+        lists = {wl["id"]: wl for wl in copy.deepcopy(DEFAULT_RULES["word_lists"])}
+        if "sets" in s:
+            sets = s["sets"]
+        else:
+            old_related = s.pop("related_words", None)
+            old_dom, old_jb = s.pop("domestic_words", None), s.pop("jianbao_words", None)
+            related = copy.deepcopy(s.get("related") or {"科技": ["keji"], "考古": ["kaogu"]})
+            if "word_lists" in s:
+                lists = {wl["id"]: wl for wl in s["word_lists"]}
+            else:
+                if old_dom is not None:
+                    lists["guochan"]["words"] = old_dom
+                if old_jb is not None:
+                    lists["jianbao"]["words"] = old_jb
+                for top, ws in (old_related or {}).items():
+                    lid = (related.get(top) or [None])[0]
+                    if lid in lists:
+                        lists[lid]["words"] = ws
+                    elif words(ws):
+                        lid = uuid.uuid4().hex[:6]
+                        lists[lid] = {"id": lid, "name": f"{top}相关词", "words": ws}
+                        related[top] = [lid]
+            g = lambda k, d: s.get(k, d)
+            names = list(dict.fromkeys(list(tops) + list(related)))
+            sets = {}
+            for top in names:
+                sets[top] = {"unrelated_on": g("unrelated_on", True), "unrelated_max": g("unrelated_max", 33.3),
+                             "related": list(related.get(top, [])),
+                             "fans_on": g("fans_on", True), "fans_max": g("fans_max", 1000000),
+                             "min_videos_on": g("min_videos_on", True), "min_videos": g("min_videos", 10),
+                             "custom_rules": []}
+            for key, label, dflt_scope, dflt_list in (("domestic", "国产品牌视频多", "科技", "guochan"),
+                                                     ("jianbao", "鉴宝视频多", "考古", "jianbao")):
+                top, lid = g(f"{key}_scope", dflt_scope), g(f"{key}_list", dflt_list)
+                if top in sets and lid in lists:
+                    sets[top]["custom_rules"].append({
+                        "id": key, "enabled": g(f"{key}_on", True), "label": label, "type": "title_ratio",
+                        "lists": [lid], "words": "", "op": ">", "value": g(f"{key}_max", 33.3), "field": "fans"})
+                    if key == "domestic" and lid not in sets[top]["related"]:
+                        sets[top]["related"].append(lid)  # 讲国产品牌的视频本身也属于这个类别（以前就这样算）
+            for c in s.get("custom_rules", []):
+                c = {**c}
+                scope = c.pop("scope", "")
+                c.setdefault("lists", [])
+                for top in ([scope] if scope else names):
+                    if top in sets:
+                        sets[top]["custom_rules"].append(copy.deepcopy(c))
+        for top, st in sets.items():
+            for k, v in DEFAULT_SET.items():
+                st.setdefault(k, copy.deepcopy(v))
+            for c in st["custom_rules"]:
+                c.setdefault("lists", [])
+                c.pop("scope", None)
+        return {"version": 2, "sets": sets, "word_lists": list(lists.values()) if "sets" not in saved
+                else s.get("word_lists", list(lists.values()))}
 
     def rules(self):
-        r = copy.deepcopy(DEFAULT_RULES)
+        """规则：{word_lists, sets: {主类别: 那个类别的规则}}。类别树里新加的主类别用默认规则"""
+        tops = self.top_categories()
         if os.path.exists(self.rules_path):
             with open(self.rules_path, encoding="utf-8") as f:
-                r.update(self.normalize(json.load(f)))
-        for top in self.top_categories():
-            r["related"].setdefault(top, [])
+                r = self.normalize(json.load(f), tops)
+        else:
+            r = copy.deepcopy(DEFAULT_RULES)
+        for top in tops:
+            r["sets"].setdefault(top, copy.deepcopy(DEFAULT_SET))
         return r
 
-    def save_rules(self, r):
-        clean = {k: r[k] for k in DEFAULT_RULES if k in r}
-        for k in ("unrelated_max", "domestic_max", "jianbao_max"):
-            clean[k] = float(clean[k])
-        for k in ("fans_max", "min_videos"):
-            clean[k] = int(clean[k])
-        for k in ("unrelated_on", "domestic_on", "jianbao_on", "fans_on", "min_videos_on"):
-            clean[k] = bool(clean.get(k, True))
+    def rule_set(self, r, top):
+        return r["sets"].get(top) or DEFAULT_SET
 
+    def save_rules(self, r):
         lists, names = [], set()
         for wl in r.get("word_lists", []):
             name = (wl.get("name") or "").strip()
@@ -213,37 +252,37 @@ class Reviewer:
             lid = str(wl.get("id") or "")
             lists.append({"id": lid if re.fullmatch(r"[\w-]{1,32}", lid) else uuid.uuid4().hex[:6],
                           "name": name, "words": " ".join(words(wl.get("words")))})
-        ids = {wl["id"]: wl["name"] for wl in lists}
-        clean["word_lists"] = lists
-        clean["related"] = {top: [i for i in v if i in ids] for top, v in (r.get("related") or {}).items()}
-        for k, no in (("domestic_list", 2), ("jianbao_list", 3)):
-            if clean.get(k) and clean[k] not in ids:
-                raise ValueError(f"规则 {no} 用的词表已经不存在了，请重新选一个")
-
-        customs = []
-        for c in r.get("custom_rules", []):
-            if c.get("type") not in RULE_TYPES:
-                raise ValueError(f"未知的规则类型：{c.get('type')}")
-            if c["type"] == "number" and c.get("field") not in NUMBER_FIELDS:
-                raise ValueError(f"未知的数值字段：{c.get('field')}")
-            label = (c.get("label") or "").strip() or "自定义规则"
-            sel = [i for i in c.get("lists") or [] if i in ids]
-            if c["type"] != "number" and not sel and not words(c.get("words")):
-                raise ValueError(f"规则「{label}」还没选词表，也没有另加词")
-            customs.append({
-                "id": c.get("id") or uuid.uuid4().hex[:6],
-                "enabled": bool(c.get("enabled", True)),
-                "label": label,
-                "type": c["type"],
-                "scope": c.get("scope", ""),
-                "lists": sel if c["type"] != "number" else [],
-                "words": " ".join(words(c.get("words"))) if c["type"] != "number" else "",
-                "op": ">" if c.get("op", ">") == ">" else "<",
-                "value": float(c.get("value") or 0),
-                "field": c.get("field", "fans"),
-            })
-        clean["custom_rules"] = customs
-        userdata.save_json(self.rules_path, clean, "筛选规则")
+        ids = {wl["id"] for wl in lists}
+        sets = {}
+        for top, st in (r.get("sets") or {}).items():
+            clean = {"unrelated_on": bool(st.get("unrelated_on", True)), "unrelated_max": float(st.get("unrelated_max", 33.3)),
+                     "related": [i for i in st.get("related") or [] if i in ids],
+                     "fans_on": bool(st.get("fans_on", True)), "fans_max": int(st.get("fans_max", 1000000)),
+                     "min_videos_on": bool(st.get("min_videos_on", True)), "min_videos": int(st.get("min_videos", 10))}
+            customs = []
+            for c in st.get("custom_rules", []):
+                if c.get("type") not in RULE_TYPES:
+                    raise ValueError(f"未知的规则类型：{c.get('type')}")
+                if c["type"] == "number" and c.get("field") not in NUMBER_FIELDS:
+                    raise ValueError(f"未知的数值字段：{c.get('field')}")
+                label = (c.get("label") or "").strip() or "自定义规则"
+                sel = [i for i in c.get("lists") or [] if i in ids]
+                if c["type"] != "number" and not sel and not words(c.get("words")):
+                    raise ValueError(f"「{top}」的规则「{label}」还没选词表，也没有另加词")
+                customs.append({
+                    "id": c.get("id") or uuid.uuid4().hex[:6],
+                    "enabled": bool(c.get("enabled", True)),
+                    "label": label,
+                    "type": c["type"],
+                    "lists": sel if c["type"] != "number" else [],
+                    "words": " ".join(words(c.get("words"))) if c["type"] != "number" else "",
+                    "op": ">" if c.get("op", ">") == ">" else "<",
+                    "value": float(c.get("value") or 0),
+                    "field": c.get("field", "fans"),
+                })
+            clean["custom_rules"] = customs
+            sets[top] = clean
+        userdata.save_json(self.rules_path, {"version": 2, "sets": sets, "word_lists": lists}, "筛选规则")
 
     def top_categories(self):
         return [n["name"] for n in self.categories.tree]
@@ -264,24 +303,22 @@ class Reviewer:
         return out
 
     def _matchers(self, r):
+        """{主类别: 「相关」匹配器}，{(主类别, 规则 id): 自定义规则的匹配器}"""
         lists = {wl["id"]: words(wl["words"]) for wl in r["word_lists"]}
 
         def pick(ids, extra=""):
             return {w for i in ids for w in lists.get(i, [])} | set(words(extra))
-        dom_words = pick([r["domestic_list"]])
-        # 讲国产品牌的视频本身也属于科技内容，所以国产品牌词也算「相关」
-        related = {top: Matcher(self.tree_words(top) | pick(ids)
-                                | (dom_words if top == r["domestic_scope"] else set()))
-                   for top, ids in r["related"].items()}
-        custom = {c["id"]: Matcher(pick(c["lists"], c["words"])) for c in r["custom_rules"]
-                  if c["enabled"] and c["type"] in ("title_ratio", "name_contains")}
-        return related, Matcher(dom_words), Matcher(pick([r["jianbao_list"]])), custom
+        related = {top: Matcher(self.tree_words(top) | pick(st["related"])) for top, st in r["sets"].items()}
+        custom = {(top, c["id"]): Matcher(pick(c["lists"], c["words"])) for top, st in r["sets"].items()
+                  for c in st["custom_rules"] if c["enabled"] and c["type"] in ("title_ratio", "name_contains")}
+        return related, custom
 
     # ---------- 清晰度抽查 ----------
     # 频道视频列表里没有清晰度，要一个个视频去查，所以只抽查最新的 RES_SAMPLE 个，
     # 而且只有启用了「低于720P的视频占比」规则、频道又在规则的类别里时才查。
     def _res_scopes(self):
-        return {c["scope"] for c in self.rules()["custom_rules"]
+        """启用了「低于720P的视频占比」规则的主类别"""
+        return {top for top, st in self.rules()["sets"].items() for c in st["custom_rules"]
                 if c["enabled"] and c["type"] == "number" and c["field"] == "low_res"}
 
     def _tops_of(self, mid):
@@ -291,7 +328,7 @@ class Reviewer:
     def res_pending(self, mid):
         """这个频道还要查清晰度的视频（最新 RES_SAMPLE 个里没查过的）；不需要查时返回空"""
         scopes = self._res_scopes()
-        if not scopes or ("" not in scopes and not scopes & self._tops_of(mid)):
+        if not scopes & self._tops_of(mid):
             return []
         return [r["bvid"] for r in self.store.q(
             """SELECT v.bvid, r.bvid checked FROM videos v LEFT JOIN video_res r ON r.bvid = v.bvid
@@ -321,20 +358,25 @@ class Reviewer:
             cats[r["mid"]][r["category"]] += r["n"]
         return cats
 
-    def _flags(self, titles, tops, r, matchers):
-        """每个标题：相关依据词、国产品牌词、鉴宝词、命中的自定义标题规则"""
-        related, domestic, jianbao, custom = matchers
-        title_rules = [c for c in r["custom_rules"] if c["enabled"] and c["type"] == "title_ratio"
-                       and (not c["scope"] or c["scope"] in tops)]
+    @staticmethod
+    def _main_top(cc):
+        """频道命中最多的主类别：用这个类别的规则判断它"""
+        tops = collections.Counter()
+        for path, k in cc.items():
+            tops[path.split(" > ")[0]] += k
+        return (tops.most_common(1)[0][0] if tops else ""), set(tops)
+
+    def _flags(self, titles, tops, top, r, matchers):
+        """每个标题：相关依据词（频道所属的任何一个主类别算相关都行）、命中的自定义标题规则（按主类别的规则）"""
+        related, custom = matchers
+        title_rules = [c for c in self.rule_set(r, top)["custom_rules"] if c["enabled"] and c["type"] == "title_ratio"]
         out = []
         for t in titles:
-            rel = next((w for top in tops if top in related for w in [related[top].find(t)] if w), None)
+            rel = next((w for x in tops if x in related for w in [related[x].find(t)] if w), None)
             out.append({
                 "related": rel,
-                "domestic": domestic.find(t) if r["domestic_scope"] in tops else None,
-                "jianbao": jianbao.find(t) if r["jianbao_scope"] in tops else None,
                 "custom": [{"id": c["id"], "label": c["label"], "word": w} for c in title_rules
-                           for w in [custom[c["id"]].find(t)] if w],
+                           for w in [custom[(top, c["id"])].find(t)] if w],
             })
         return out
 
@@ -351,7 +393,7 @@ class Reviewer:
             self.store.db.commit()
         r = self.rules()
         matchers = self._matchers(r)
-        custom_m = matchers[3]
+        custom_m = matchers[1]
         cats = self._channel_cats()
         vids = collections.defaultdict(list)
         for v in self.store.q("SELECT mid, title, pubdate, play FROM videos"):
@@ -364,30 +406,21 @@ class Reviewer:
             if mids is not None and mid not in mids:
                 continue
             cc = cats.get(mid) or collections.Counter()
-            tops = collections.Counter()
-            for path, k in cc.items():
-                tops[path.split(" > ")[0]] += k
-            top = tops.most_common(1)[0][0] if tops else ""
+            top, tops = self._main_top(cc)
+            st = self.rule_set(r, top)  # 用频道所属主类别的那套规则
             main = cc.most_common(1)[0][0] if cc else ""
             vs = vids.get(mid, [])
             n = len(vs)
-            flags = self._flags([v["title"] for v in vs], set(tops), r, matchers)
+            flags = self._flags([v["title"] for v in vs], tops, top, r, matchers)
             pct = lambda cnt: round(100 * cnt / n, 1) if n else None
             unrelated = pct(sum(not f["related"] for f in flags))
-            dom = pct(sum(bool(f["domestic"]) for f in flags)) if r["domestic_scope"] in tops else None
-            jb = pct(sum(bool(f["jianbao"]) for f in flags)) if r["jianbao_scope"] in tops else None
-            enough = n >= r["min_videos"] or not r["min_videos_on"]
+            enough = n >= st["min_videos"] or not st["min_videos_on"]
 
             reasons, stats = [], {}
-            if r["fans_on"] and c["fans"] is not None and c["fans"] > r["fans_max"]:
-                reasons.append(f"粉丝 {c['fans']} 超过上限 {r['fans_max']}")
-            if enough and n:
-                if r["unrelated_on"] and unrelated > r["unrelated_max"]:
-                    reasons.append(f"无关视频 {unrelated}%")
-                if r["domestic_on"] and dom is not None and dom > r["domestic_max"]:
-                    reasons.append(f"国产品牌视频 {dom}%")
-                if r["jianbao_on"] and jb is not None and jb > r["jianbao_max"]:
-                    reasons.append(f"鉴宝视频 {jb}%")
+            if st["fans_on"] and c["fans"] is not None and c["fans"] > st["fans_max"]:
+                reasons.append(f"粉丝 {c['fans']} 超过上限 {st['fans_max']}")
+            if enough and n and st["unrelated_on"] and unrelated > st["unrelated_max"]:
+                reasons.append(f"无关视频 {unrelated}%")
 
             # 自定义规则
             dates = [v["pubdate"] for v in vs if v["pubdate"]]
@@ -398,8 +431,8 @@ class Reviewer:
                 "low_res": low_res.get(mid),
             }
             waiting = []
-            for cr in r["custom_rules"]:
-                if not cr["enabled"] or (cr["scope"] and cr["scope"] not in tops):
+            for cr in st["custom_rules"]:
+                if not cr["enabled"]:
                     continue
                 if cr["type"] == "title_ratio":
                     if not (enough and n):
@@ -409,7 +442,7 @@ class Reviewer:
                     if self._cmp(v, cr["op"], cr["value"]):
                         reasons.append(f"{cr['label']}（{v}%）")
                 elif cr["type"] == "name_contains":
-                    w = custom_m[cr["id"]].find(c["name"])
+                    w = custom_m[(top, cr["id"])].find(c["name"])
                     if w:
                         reasons.append(f"{cr['label']}（频道名含「{w}」）")
                 else:
@@ -433,7 +466,7 @@ class Reviewer:
                 decision, reason = "待定", waiting[0]
             else:
                 decision, reason = "通过", ""
-            rows.append((mid, top, main, n, unrelated, dom, jb, decision, reason,
+            rows.append((mid, top, main, n, unrelated, None, None, decision, reason,
                          json.dumps(stats, ensure_ascii=False), now()))
         with self.store.lock:
             self.store.db.executemany("""
@@ -472,22 +505,37 @@ class Reviewer:
     BASE = """FROM channels c JOIN reviews r ON r.mid = c.mid"""
     DECISION = "COALESCE(r.manual_decision, r.auto_decision)"
 
-    def summary(self):
+    IN_TOP = """c.mid IN (SELECT v.mid FROM hits h JOIN videos v ON v.bvid = h.bvid
+                          WHERE h.category = ? OR h.category LIKE ?)"""
+
+    def summary(self, top=""):
+        """各结论的频道数。top 不为空时只算这个主类别的（按频道的主类别算）"""
+        t, ta = (" AND r.top_category = ?", [top]) if top else ("", [])
+        c, ca = (f" AND {self.IN_TOP}", [top, top + " > %"]) if top else ("", [])
+        q = lambda sql, args=(): self.store.q(sql, list(args))[0]["n"]
         out = {"通过": 0, "淘汰": 0, "待定": 0, "手动": 0}
-        for row in self.store.q(f"SELECT {self.DECISION} d, COUNT(*) n {self.BASE} GROUP BY d"):
+        for row in self.store.q(f"SELECT {self.DECISION} d, COUNT(*) n {self.BASE} WHERE 1 {t} GROUP BY d", ta):
             out[row["d"]] = row["n"]
-        out["手动"] = self.store.q(f"SELECT COUNT(*) n {self.BASE} WHERE r.manual_decision IS NOT NULL")[0]["n"]
-        out["未筛选"] = self.store.q("""SELECT COUNT(*) n FROM channels WHERE status = ?
-                                       AND mid NOT IN (SELECT mid FROM reviews)""", (DONE,))[0]["n"]
-        out["未抓全"] = self.store.q("SELECT COUNT(*) n FROM channels WHERE status IS NOT ?", (DONE,))[0]["n"]
-        out["已抓全"] = self.store.q("SELECT COUNT(*) n FROM channels WHERE status = ?", (DONE,))[0]["n"]
-        out["待导出"] = self.store.q(f"""SELECT COUNT(*) n {self.BASE}
-                                      WHERE {self.DECISION} = '通过' AND r.exported_at IS NULL""")[0]["n"]
+        out["手动"] = q(f"SELECT COUNT(*) n {self.BASE} WHERE r.manual_decision IS NOT NULL {t}", ta)
+        out["未筛选"] = q("""SELECT COUNT(*) n FROM channels WHERE status = ?
+                            AND mid NOT IN (SELECT mid FROM reviews)""", [DONE])
+        out["未抓全"] = q(f"SELECT COUNT(*) n FROM channels c WHERE status IS NOT ? {c}", [DONE] + ca)
+        out["已抓全"] = q(f"SELECT COUNT(*) n FROM channels c WHERE status = ? {c}", [DONE] + ca)
+        out["待导出"] = q(f"""SELECT COUNT(*) n {self.BASE}
+                             WHERE {self.DECISION} = '通过' AND r.exported_at IS NULL {t}""", ta)
         return out
 
-    def list(self, decision="", q="", manual_only=False, new_only=False):
+    def top_counts(self):
+        """每个主类别有多少个有筛选结论的频道"""
+        return {r["t"]: r["n"] for r in self.store.q(
+            f"SELECT r.top_category t, COUNT(*) n {self.BASE} GROUP BY r.top_category")}
+
+    def list(self, decision="", q="", manual_only=False, new_only=False, top=""):
         self.assign_names()
         conds, args = [], []
+        if top:
+            conds.append("r.top_category = ?")
+            args.append(top)
         if new_only:
             conds.append("r.exported_at IS NULL")
         if decision:
@@ -542,17 +590,17 @@ class Reviewer:
                 self.store.q(f"SELECT r.mid, {self.DECISION} d {self.BASE} WHERE {self.DECISION} IN ('通过', '淘汰')")}
 
     def channel_detail(self, mid):
-        """频道的每个视频，标出被判为无关 / 国产 / 鉴宝 / 自定义规则的依据词，方便核对"""
+        """频道的每个视频，标出被判为相关 / 无关 / 自定义标题规则的依据词，方便核对"""
         r = self.rules()
         rev = self.store.q("SELECT * FROM reviews WHERE mid = ?", (mid,))
-        cc = self._channel_cats().get(mid) or {}
-        tops = {p.split(" > ")[0] for p in cc}
+        cc = self._channel_cats().get(mid) or collections.Counter()
+        top, tops = self._main_top(cc)
         vids = self.store.q("SELECT bvid, title, url, play, pubdate FROM videos WHERE mid = ? ORDER BY pubdate DESC",
                             (mid,))
-        for v, f in zip(vids, self._flags([v["title"] for v in vids], tops, r, self._matchers(r))):
+        for v, f in zip(vids, self._flags([v["title"] for v in vids], tops, top, r, self._matchers(r))):
             v.update(f)
         ch = self.store.q("SELECT * FROM channels WHERE mid = ?", (mid,))
-        title_rules = [{"id": c["id"], "label": c["label"]} for c in r["custom_rules"]
-                       if c["enabled"] and c["type"] == "title_ratio" and (not c["scope"] or c["scope"] in tops)]
-        return {"channel": ch[0] if ch else None, "review": rev[0] if rev else None,
+        title_rules = [{"id": c["id"], "label": c["label"]} for c in self.rule_set(r, top)["custom_rules"]
+                       if c["enabled"] and c["type"] == "title_ratio"]
+        return {"channel": ch[0] if ch else None, "review": rev[0] if rev else None, "top": top,
                 "categories": sorted(cc), "videos": vids, "title_rules": title_rules}

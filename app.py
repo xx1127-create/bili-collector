@@ -1,6 +1,7 @@
 """B站视频采集器 —— 本地网页应用。运行：python3 app.py，然后在浏览器打开 http://127.0.0.1:8765"""
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -136,8 +137,9 @@ def filter_run():
 @app.get("/api/filter/list")
 def filter_list():
     a = request.args
-    return jsonify(summary=reviewer.summary(),
-                   rows=reviewer.list(a.get("decision", ""), a.get("q", "").strip(), a.get("manual") == "1"))
+    top = a.get("top", "")
+    return jsonify(summary=reviewer.summary(top), top_counts=reviewer.top_counts(),
+                   rows=reviewer.list(a.get("decision", ""), a.get("q", "").strip(), a.get("manual") == "1", top=top))
 
 
 @app.get("/api/filter/channel/<int:mid>")
@@ -159,7 +161,7 @@ def filter_set(mid):
 def filter_export():
     b = request.get_json(silent=True) or {}
     return jsonify(export_review(reviewer, store, OUT, os.path.join(BASE, "templates", "B站模版.xlsx"),
-                                 include_exported=bool(b.get("include_exported"))))
+                                 include_exported=bool(b.get("include_exported")), top=b.get("top", "")))
 
 
 @app.get("/api/categories")
@@ -253,8 +255,33 @@ def stop():
 @app.get("/api/status")
 def status():
     return jsonify(running=job.running, **{k: v for k, v in job.state.items() if k != "running"},
-                   stats=store.stats(), logs=list(job.logs)[-300:],
+                   stats=store.stats(), logs=list(job.logs)[-300:], cats=job.cat_stats(),
                    checkpoint=job.checkpoint_info(), now=time.time())
+
+
+# 页面状态：类别树勾了哪些、收起了哪些、抓取设置、筛选页选的类别。存在 data/ 里，下次打开（换浏览器也一样）还是原样
+UI_STATE = os.path.join(DATA, "ui_state.json")
+
+
+@app.get("/api/ui-state")
+def get_ui_state():
+    try:
+        with open(UI_STATE, encoding="utf-8") as f:
+            return jsonify(json.load(f))
+    except (OSError, ValueError):
+        return jsonify({})
+
+
+@app.put("/api/ui-state")
+def put_ui_state():
+    """只更新传来的几项（采集页存勾选和抓取设置，筛选页存选的类别），其他的保留"""
+    state = get_ui_state().get_json()
+    state.update(request.get_json())
+    tmp = UI_STATE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(state, f, ensure_ascii=False)
+    os.replace(tmp, UI_STATE)
+    return jsonify(ok=True)
 
 
 @app.post("/api/export")
@@ -294,6 +321,41 @@ def userdata_import():
         return jsonify(error=f"导入失败：{e}"), 400
     reviewer.run()
     return jsonify(done=done)
+
+
+# 全部数据（换电脑用）：数据库、类别、规则、采集进度、勾选状态、导出过的文件，可选带上登录状态
+TMP = os.path.join(DATA, ".tmp")
+
+
+@app.get("/api/fulldata/export")
+def fulldata_export():
+    shutil.rmtree(TMP, ignore_errors=True)  # 清掉上次导出留下的文件
+    os.makedirs(TMP)
+    name = f"B站采集器全部数据_{time.strftime('%Y%m%d-%H%M')}.zip"
+    path = os.path.join(TMP, name)
+    try:
+        userdata.export_full(path, store, DATA, OUT, with_login=request.args.get("login") == "1")
+    except Exception as e:
+        return jsonify(error=f"导出失败：{e}"), 500
+    return send_file(path, as_attachment=True, download_name=name)
+
+
+@app.post("/api/fulldata/import")
+def fulldata_import():
+    if job.running:
+        return jsonify(error="正在采集，等采集结束或点「停止」后再导入"), 400
+    shutil.rmtree(TMP, ignore_errors=True)
+    os.makedirs(TMP)
+    path = os.path.join(TMP, "import.zip")
+    with open(path, "wb") as f:  # 文件可能有几百 MB，边收边写，不放在内存里
+        shutil.copyfileobj(request.stream, f, 1 << 20)
+    try:
+        manifest, done = userdata.import_full(path, os.path.join(TMP, "import"), store, cats, reviewer, job, DATA, OUT)
+    except (ValueError, KeyError, OSError) as e:
+        return jsonify(error=f"导入失败：{e}"), 400
+    finally:
+        shutil.rmtree(TMP, ignore_errors=True)
+    return jsonify(done=done, exported_at=manifest.get("exported_at"))
 
 
 @app.post("/api/open-backups")
@@ -386,7 +448,7 @@ def old_migrate():
     if job.running:
         return jsonify(error="正在采集，等采集结束或点「停止」后再搬"), 400
     try:
-        done = userdata.migrate_from(request.get_json()["path"], store, cats, reviewer, job, DATA)
+        done = userdata.migrate_from(request.get_json()["path"], store, cats, reviewer, job, DATA, OUT)
     except (KeyError, ValueError, TypeError, OSError) as e:
         return jsonify(error=f"搬的时候出错了：{e}"), 400
     reviewer.run()

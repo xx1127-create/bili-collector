@@ -19,6 +19,10 @@ CREATE TABLE IF NOT EXISTS channels (
     mid INTEGER PRIMARY KEY, name TEXT, url TEXT, fans INTEGER,
     total_videos INTEGER, fetched_videos INTEGER, status TEXT, crawled_at TEXT
 );
+CREATE TABLE IF NOT EXISTS searched (
+    keyword TEXT, category TEXT, done_at TEXT,
+    PRIMARY KEY (keyword, category)
+);
 CREATE TABLE IF NOT EXISTS video_res (
     bvid TEXT PRIMARY KEY, res INTEGER, checked_at TEXT
 );
@@ -38,7 +42,12 @@ class Store:
 
     def ensure_schema(self):
         with self.lock:
+            new = not self.db.execute("SELECT 1 FROM sqlite_master WHERE name = 'searched'").fetchone()
             self.db.executescript(SCHEMA)
+            if new:  # 旧版本没有「搜过哪些关键词」的记录：有搜索结果的关键词都算搜过
+                self.db.execute("INSERT OR IGNORE INTO searched SELECT DISTINCT keyword, category, MIN(found_at) "
+                                "FROM hits GROUP BY keyword, category")
+                self.db.commit()
 
     def q(self, sql, args=()):
         with self.lock:
@@ -64,6 +73,28 @@ class Store:
             self.db.executemany("INSERT OR IGNORE INTO hits VALUES (?,?,?,?)",
                                 [(b, category, keyword, now()) for b in bvids])
             self.db.commit()
+
+    # ---------- 关键词搜过没有（按类别记，类别树加了新的子类，只搜新的） ----------
+    def searched(self):
+        return {(r["keyword"], r["category"]) for r in self.q("SELECT keyword, category FROM searched")}
+
+    def mark_searched(self, keyword, paths):
+        with self.lock:
+            self.db.executemany("INSERT OR REPLACE INTO searched VALUES (?,?,?)", [(keyword, p, now()) for p in paths])
+            self.db.commit()
+
+    def unmark_searched(self, keyword):
+        with self.lock:
+            self.db.execute("DELETE FROM searched WHERE keyword = ?", (keyword,))
+            self.db.commit()
+
+    def copy_hits(self, keyword, src, dst):
+        """同一个关键词在别的类别下搜过：把那次的搜索结果也记到新类别下，不用再搜一遍"""
+        with self.lock:
+            n = self.db.execute("""INSERT OR IGNORE INTO hits SELECT bvid, ?, keyword, ? FROM hits
+                                    WHERE keyword = ? AND category = ?""", (dst, now(), keyword, src)).rowcount
+            self.db.commit()
+        return n
 
     def ensure_channel(self, mid, name):
         with self.lock:
@@ -114,6 +145,7 @@ class Store:
             mids = [r[0] for r in db.execute(f"""SELECT DISTINCT v.mid FROM hits h JOIN videos v ON v.bvid = h.bvid
                                                  WHERE h.category IN ({marks}) AND v.mid IS NOT NULL""", cats)]
             hits = db.execute(f"DELETE FROM hits WHERE category IN ({marks})", cats).rowcount
+            db.execute(f"DELETE FROM searched WHERE category IN ({marks})", cats)
             kept = {r[0] for r in db.execute("""SELECT DISTINCT v.mid FROM hits h JOIN videos v ON v.bvid = h.bvid""")}
             gone = [(m,) for m in mids if m not in kept]
             videos = sum(db.execute("DELETE FROM videos WHERE mid = ?", g).rowcount for g in gone)
@@ -125,5 +157,6 @@ class Store:
 
     def clear(self):
         with self.lock:
-            self.db.executescript("DELETE FROM videos; DELETE FROM hits; DELETE FROM channels;")
+            self.db.executescript("DELETE FROM videos; DELETE FROM hits; DELETE FROM channels; "
+                                  "DELETE FROM searched; DELETE FROM video_res;")
             self.db.commit()

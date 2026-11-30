@@ -44,6 +44,8 @@
   .rule .act.wait { color:var(--wait); }
   .custom { border:1px dashed var(--line); border-radius:8px; padding:4px; display:flex; flex-direction:column; gap:2px; }
   .examples { color:var(--muted); font-size:12px; margin:6px 0 0 4px; }
+  .topbar { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  h3 .spacer { flex:1; }
   .examples code { background:#f4f4f5; padding:0 4px; border-radius:3px; }
   .sub { margin:0 0 4px 54px; font-size:12px; color:var(--muted); display:flex; flex-direction:column; gap:4px; }
   .sub .rel { display:flex; align-items:center; gap:6px; flex-wrap:wrap; }
@@ -125,22 +127,30 @@
   <nav><a href="/">采集</a><a href="/results">查看结果</a><a href="/filter" class="on">筛选</a></nav>
 </header>
 <main>
+  <section class="card topbar">
+    <b>类别</b><span class="tabs" id="topTabs"></span>
+    <span class="hint">每个类别有自己的一套筛选规则，下面的规则和频道列表只显示选中的这个类别</span>
+  </section>
+
   <details class="card" id="rulesCard">
-    <summary>筛选规则 <span class="hint">点开修改；勾选框控制每条规则是否启用；改完点「保存规则并重新筛选」</span></summary>
+    <summary><span id="rulesTitle">筛选规则</span> <span class="hint">点开修改；勾选框控制每条规则是否启用；改完点「保存规则并重新筛选」</span></summary>
 
-    <h3>内置规则</h3>
-    <div id="builtin"></div>
+    <div id="noTop" class="msg" style="margin-top:10px" hidden>还没有类别。先在「采集」页的类别树里添加主类别。</div>
+    <div id="setArea">
+      <h3>内置规则 <span class="spacer"></span><span class="hint">从别的类别复制规则：</span><select id="copyFrom"></select></h3>
+      <div id="builtin"></div>
 
-    <h3>自定义规则 <span class="hint">满足条件的频道 → 筛掉</span>
-      <button class="mini" onclick="addRule('title_ratio')">＋ 标题占比规则</button>
-      <button class="mini" onclick="addRule('name_contains')">＋ 频道名规则</button>
-      <button class="mini" onclick="addRule('number')">＋ 数值规则</button>
-    </h3>
-    <div class="custom" id="custom"></div>
-    <div class="examples">
-      例子：<code>美食 类频道，标题含【美食】词表里的词的视频 低于 40%</code>
-      <code>科技 类频道，标题含【游戏】词表里的词的视频 超过 30%</code>
-      <code>全部类别 频道名含【官方号】词表里的词</code>　<code>停更天数大于 365</code>
+      <h3>自定义规则 <span class="hint">满足条件的频道 → 筛掉</span>
+        <button class="mini" onclick="addRule('title_ratio')">＋ 标题占比规则</button>
+        <button class="mini" onclick="addRule('name_contains')">＋ 频道名规则</button>
+        <button class="mini" onclick="addRule('number')">＋ 数值规则</button>
+      </h3>
+      <div class="custom" id="custom"></div>
+      <div class="examples">
+        例子：<code>标题含【美食】词表里的词的视频 低于 40%</code>
+        <code>标题含【游戏】词表里的词的视频 超过 30%</code>
+        <code>频道名含【官方号】词表里的词</code>　<code>停更天数大于 365</code>
+      </div>
     </div>
 
     <h3>词库 <span class="hint">规则里用到的词都放在这里，一个主题一个词表。规则里点「＋ 选词表」选用，也可以在那里直接新建</span>
@@ -208,12 +218,14 @@ async function api(method, url, body) {
 }
 
 let rules = null, tops = [], view = '通过', manualOnly = false, cur = null, detail = null, dView = 'all';
+let topSel = '';  // 现在看哪个主类别，记在 data/ui_state.json 里
 
 // ---------- 规则 ----------
-// 页面上的规则先改在 rules 里，点「保存」才写到服务器。结构性改动（新建/删除词表、选词表、加删规则）
-// 都是：先把页面上的输入收回 rules（collect），改 rules，再整体重画（renderRules），这样不会丢掉没保存的输入。
-const scopeSel = (val, cls = 'scope') => `<select class="${cls}"><option value="">全部类别</option>${tops.map(t => `<option ${t === val ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
-const onBox = k => `<input type="checkbox" data-on="${k}" ${rules[k] ? 'checked' : ''}>`;
+// 规则按主类别分开：rules.sets[主类别] 是那个类别的一套规则，词库 rules.word_lists 大家共用。
+// 页面上一次只显示一个类别的规则。改的内容先放在 rules 里，切换类别也不会丢，点「保存」才把所有类别一起写到服务器。
+// 结构性改动（新建/删除词表、选词表、加删规则）都是：先把页面上的输入收回 rules（collect），改 rules，再整体重画（renderRules）。
+const S = () => rules.sets[topSel];
+const onBox = k => `<input type="checkbox" data-on="${k}" ${S()[k] ? 'checked' : ''}>`;
 const listName = id => (rules.word_lists.find(l => l.id === id) || {}).name;
 const wordCount = s => (s || '').split(/[\s,，、;；]+/).filter(Boolean).length;
 const NEW = '__new';
@@ -225,31 +237,31 @@ function picker(key, ids) {  // 多选词表：已选的显示成小标签，下
     ids.map(id => `<span class="chip">${esc(listName(id))}<b data-x="${esc(id)}" title="不用这个词表">×</b></span>`).join('') +
     `<select class="pick"><option value="">＋ 选词表</option>${rest.map(l => `<option value="${esc(l.id)}">${esc(l.name)}</option>`).join('')}<option value="${NEW}">＋ 新建词表…</option></select></span>`;
 }
-const listSel = (id, val) => `<select class="listsel" id="${id}">${rules.word_lists.map(l => `<option value="${esc(l.id)}" ${l.id === val ? 'selected' : ''}>【${esc(l.name)}】</option>`).join('')}<option value="${NEW}">＋ 新建词表…</option></select>`;
 
 function renderBuiltin() {
-  const topSel = (k) => `<select id="${k}">${tops.map(t => `<option ${t === rules[k] ? 'selected' : ''}>${esc(t)}</option>`).join('')}</select>`;
+  const st = S();
   $('builtin').innerHTML = `
-    <div class="rule">${onBox('unrelated_on')}<span class="no">1</span>跟所属类别无关的视频超过 <input type="number" id="unrelated_max" step="0.1" value="${rules.unrelated_max}"> % <span class="act">→ 筛掉</span></div>
-    <div class="sub"><span>标题含下面词表里的词就算「相关」。类别树里的类别名和关键词自动算相关，不用另加。</span>
-      ${tops.map(t => `<div class="rel"><b>${esc(t)}</b>${picker('related:' + t, rules.related[t] || [])}</div>`).join('')}</div>
-    <div class="rule">${onBox('domestic_on')}<span class="no">2</span>${topSel('domestic_scope')} 类频道，标题含 ${listSel('domestic_list', rules.domestic_list)} 里的词的视频超过 <input type="number" id="domestic_max" step="0.1" value="${rules.domestic_max}"> % <span class="act">→ 筛掉</span></div>
-    <div class="rule">${onBox('jianbao_on')}<span class="no">3</span>${topSel('jianbao_scope')} 类频道，标题含 ${listSel('jianbao_list', rules.jianbao_list)} 里的词的视频超过 <input type="number" id="jianbao_max" step="0.1" value="${rules.jianbao_max}"> % <span class="act">→ 筛掉</span></div>
-    <div class="rule">${onBox('fans_on')}<span class="no">4</span>粉丝数超过 <input type="number" id="fans_max" class="wide" step="10000" value="${rules.fans_max}"> <span class="hint" id="fansHint"></span> <span class="act">→ 筛掉</span></div>
-    <div class="rule">${onBox('min_videos_on')}<span class="no">5</span>已抓到的视频少于 <input type="number" id="min_videos" value="${rules.min_videos}"> 个 <span class="act wait">→ 待定</span><span class="hint">（频道视频太少，先不判断；停用后视频再少也照样判断）</span></div>
-    <div class="rule"><span class="no">·</span><span class="hint">固定规则：只有展开并抓全的频道才参加筛选；没抓全的频道不入选也不筛掉，下次采集会继续展开。</span></div>`;
+    <div class="rule">${onBox('unrelated_on')}<span class="no">1</span>跟「${esc(topSel)}」无关的视频超过 <input type="number" id="unrelated_max" step="0.1" value="${st.unrelated_max}"> % <span class="act">→ 筛掉</span></div>
+    <div class="sub"><span>标题含下面词表里的词就算「相关」。类别树里「${esc(topSel)}」下的类别名和关键词自动算相关，不用另加。</span>
+      <div class="rel">${picker('related', st.related)}</div></div>
+    <div class="rule">${onBox('fans_on')}<span class="no">2</span>粉丝数超过 <input type="number" id="fans_max" class="wide" step="10000" value="${st.fans_max}"> <span class="hint" id="fansHint"></span> <span class="act">→ 筛掉</span></div>
+    <div class="rule">${onBox('min_videos_on')}<span class="no">3</span>已抓到的视频少于 <input type="number" id="min_videos" value="${st.min_videos}"> 个 <span class="act wait">→ 待定</span><span class="hint">（频道视频太少，先不判断；停用后视频再少也照样判断）</span></div>
+    <div class="rule"><span class="no">·</span><span class="hint">固定规则：只有展开并抓全的频道才参加筛选；没抓全的频道不入选也不筛掉，下次采集会继续展开。一个频道搜到的视频分属几个类别时，按命中最多的那个类别的规则判断。</span></div>`;
   $('builtin').querySelectorAll('[data-on]').forEach(b => { b.onchange = () => b.closest('.rule').classList.toggle('off', !b.checked); b.onchange(); });
   $('fans_max').oninput = () => $('fansHint').textContent = '（' + fmt(+$('fans_max').value) + '）';
   $('fans_max').oninput();
+  const others = tops.filter(t => t !== topSel);
+  $('copyFrom').innerHTML = `<option value="">选一个类别…</option>` + others.map(t => `<option>${esc(t)}</option>`).join('');
+  $('copyFrom').disabled = !others.length;
 }
 
 function ruleRow(c, i) {
   const opSel = (ops) => `<select class="op">${ops.map(([v, t]) => `<option value="${v}" ${c.op === v ? 'selected' : ''}>${t}</option>`).join('')}</select>`;
   const extra = `<input class="words extra" value="${esc(c.words)}" placeholder="另加词（可不填）" title="不想建词表时，也可以直接在这里写几个词">`;
   let body;
-  if (c.type === 'title_ratio') body = `${scopeSel(c.scope)} 类频道，标题含 ${picker('custom:' + i, c.lists || [])} ${extra} 里的词的视频 ${opSel([['>', '超过'], ['<', '低于']])} <input type="number" class="value" step="0.1" value="${c.value}"> %`;
-  else if (c.type === 'name_contains') body = `${scopeSel(c.scope)} 类频道，频道名含 ${picker('custom:' + i, c.lists || [])} ${extra} 里的词`;
-  else body = `${scopeSel(c.scope)} 类频道，<select class="field">${Object.entries(FIELDS).map(([k, t]) => `<option value="${k}" ${c.field === k ? 'selected' : ''}>${t}</option>`).join('')}</select> ${opSel([['>', '大于'], ['<', '小于']])} <input type="number" class="value wide" value="${c.value}">`;
+  if (c.type === 'title_ratio') body = `标题含 ${picker('custom:' + i, c.lists || [])} ${extra} 里的词的视频 ${opSel([['>', '超过'], ['<', '低于']])} <input type="number" class="value" step="0.1" value="${c.value}"> %`;
+  else if (c.type === 'name_contains') body = `频道名含 ${picker('custom:' + i, c.lists || [])} ${extra} 里的词`;
+  else body = `<select class="field">${Object.entries(FIELDS).map(([k, t]) => `<option value="${k}" ${c.field === k ? 'selected' : ''}>${t}</option>`).join('')}</select> ${opSel([['>', '大于'], ['<', '小于']])} <input type="number" class="value wide" value="${c.value}">`;
   return `<div class="rule ${c.enabled ? '' : 'off'}" data-id="${esc(c.id || '')}" data-type="${c.type}">
     <input type="checkbox" class="enabled" ${c.enabled ? 'checked' : ''}>
     <input class="label" value="${esc(c.label)}" placeholder="规则名称（会写进筛掉原因）">
@@ -257,17 +269,18 @@ function ruleRow(c, i) {
     <button class="mini bad" data-del="${i}">删除</button></div>`;
 }
 function renderCustom() {
-  $('custom').innerHTML = rules.custom_rules.length ? rules.custom_rules.map(ruleRow).join('')
-    : '<div class="msg" style="padding:8px">还没有自定义规则，点上面的按钮添加。</div>';
+  $('custom').innerHTML = S().custom_rules.length ? S().custom_rules.map(ruleRow).join('')
+    : `<div class="msg" style="padding:8px">「${esc(topSel)}」还没有自定义规则，点上面的按钮添加。</div>`;
   $('custom').querySelectorAll('.enabled').forEach(b => b.onchange = () => b.closest('.rule').classList.toggle('off', !b.checked));
 }
 
-function usage(id) {  // 这个词表被哪些规则用到
+function usage(id) {  // 这个词表被哪些类别的哪些规则用到
   const u = [];
-  for (const [t, ids] of Object.entries(rules.related)) if (tops.includes(t) && ids.includes(id)) u.push(`规则1·${t}`);
-  if (rules.domestic_list === id) u.push('规则2');
-  if (rules.jianbao_list === id) u.push('规则3');
-  for (const c of rules.custom_rules) if ((c.lists || []).includes(id)) u.push(`「${c.label || '未命名规则'}」`);
+  for (const t of tops) {
+    const st = rules.sets[t];
+    if (st.related.includes(id)) u.push(`${t}·规则1`);
+    for (const c of st.custom_rules) if ((c.lists || []).includes(id)) u.push(`${t}·「${c.label || '未命名规则'}」`);
+  }
   return u;
 }
 function renderLib() {
@@ -281,32 +294,39 @@ function renderLib() {
   }).join('') || '<div class="msg">词库是空的，点「＋ 新建词表」添加。</div>';
   $('lib').querySelectorAll('.wl').forEach(w => w.querySelector('textarea').oninput = e => w.querySelector('.cnt').textContent = wordCount(e.target.value));
 }
-function renderRules() { renderBuiltin(); renderCustom(); renderLib(); }
+function renderRules() {
+  const one = !!(topSel && rules.sets[topSel]);
+  $('rulesTitle').textContent = one ? `「${topSel}」的筛选规则` : '筛选规则';
+  $('noTop').hidden = one; $('setArea').hidden = !one;
+  if (one) { renderBuiltin(); renderCustom(); }
+  renderLib();
+}
 
 function pickerIds(el) { return el.dataset.ids ? el.dataset.ids.split(',') : []; }
 function readCustom() {
   return [...$('custom').querySelectorAll('.rule')].map(row => {
     const g = s => row.querySelector(s);
     return {id: row.dataset.id || undefined, type: row.dataset.type, enabled: g('.enabled').checked,
-      label: g('.label').value.trim(), scope: g('.scope').value, words: g('.words')?.value || '',
+      label: g('.label').value.trim(), words: g('.words')?.value || '',
       lists: g('.picker') ? pickerIds(g('.picker')) : [],
       op: g('.op')?.value || '>', value: +(g('.value')?.value || 0), field: g('.field')?.value || 'fans'};
   });
 }
-function collect() {  // 页面上的输入 → rules
-  const r = {...rules, related: {...rules.related}};
-  for (const k of ['unrelated_max', 'domestic_max', 'jianbao_max', 'fans_max', 'min_videos']) r[k] = +$(k).value;
-  $('builtin').querySelectorAll('[data-on]').forEach(b => r[b.dataset.on] = b.checked);
-  r.domestic_scope = $('domestic_scope').value; r.jianbao_scope = $('jianbao_scope').value;
-  r.domestic_list = $('domestic_list').value; r.jianbao_list = $('jianbao_list').value;
-  $('builtin').querySelectorAll('.picker').forEach(p => r.related[p.dataset.key.slice('related:'.length)] = pickerIds(p));
-  r.custom_rules = readCustom();
+function collect() {  // 页面上的输入 → rules（只收现在显示的这个类别，其他类别的改动早已收在 rules 里）
+  const r = {...rules, sets: {...rules.sets}};
+  if (topSel && r.sets[topSel] && !$('setArea').hidden) {
+    const st = r.sets[topSel] = {...r.sets[topSel]};
+    for (const k of ['unrelated_max', 'fans_max', 'min_videos']) st[k] = +$(k).value;
+    $('builtin').querySelectorAll('[data-on]').forEach(b => st[b.dataset.on] = b.checked);
+    st.related = pickerIds($('builtin').querySelector('.picker'));
+    st.custom_rules = readCustom();
+  }
   r.word_lists = [...$('lib').querySelectorAll('.wl')].map(w => ({id: w.dataset.id, name: w.querySelector('.wl-name').value.trim(), words: w.querySelector('textarea').value}));
   return r;
 }
 function setIds(key, fn) {  // 改某个选词表位置的词表
-  if (key.startsWith('related:')) { const t = key.slice(8); rules.related[t] = fn(rules.related[t] || []); }
-  else { const c = rules.custom_rules[+key.slice(7)]; c.lists = fn(c.lists || []); }
+  if (key === 'related') S().related = fn(S().related || []);
+  else { const c = S().custom_rules[+key.slice(7)]; c.lists = fn(c.lists || []); }
 }
 function newList() {  // 新建词表，返回 id；取消返回 null
   const name = (prompt('新词表的名字（例如：美食）') || '').trim();
@@ -329,7 +349,7 @@ function addRule(type) {
   const defaults = {title_ratio: {label: '', words: '', lists: [], op: '>', value: 30},
                     name_contains: {label: '', words: '', lists: []}, number: {label: '', field: 'days_since_update', op: '>', value: 365}};
   rules = collect();
-  rules.custom_rules.push({type, enabled: true, scope: '', ...defaults[type]});
+  S().custom_rules = [...S().custom_rules, {type, enabled: true, ...defaults[type]}];
   renderRules(); dirty();
   $('custom').lastElementChild.querySelector('.label').focus();
 }
@@ -341,15 +361,17 @@ $('rulesCard').addEventListener('click', e => {
     const key = e.target.closest('.picker').dataset.key;
     rules = collect(); setIds(key, ids => ids.filter(i => i !== x)); renderRules(); dirty();
   } else if (del != null) {
-    rules = collect(); rules.custom_rules.splice(+del, 1); renderRules(); dirty();
+    rules = collect(); S().custom_rules = S().custom_rules.filter((_, i) => i !== +del); renderRules(); dirty();
   } else if (dl) {
     rules = collect();
     const name = listName(dl), u = usage(dl);
-    if (rules.domestic_list === dl || rules.jianbao_list === dl) return alert(`规则${rules.domestic_list === dl ? 2 : 3}正在用「${name}」，请先在那条规则里换一个词表，再删除。`);
     if (!confirm(u.length ? `「${name}」正用在 ${u.join('、')}。\n删除后，这些规则里也会去掉它。确定删除？` : `删除词表「${name}」？`)) return;
     rules.word_lists = rules.word_lists.filter(l => l.id !== dl);
-    for (const t in rules.related) rules.related[t] = rules.related[t].filter(i => i !== dl);
-    rules.custom_rules.forEach(c => c.lists = (c.lists || []).filter(i => i !== dl));
+    for (const t in rules.sets) {
+      const st = rules.sets[t] = {...rules.sets[t]};
+      st.related = st.related.filter(i => i !== dl);
+      st.custom_rules = st.custom_rules.map(c => ({...c, lists: (c.lists || []).filter(i => i !== dl)}));
+    }
     renderRules(); dirty();
   }
 });
@@ -362,21 +384,34 @@ $('rulesCard').addEventListener('change', e => {
     if (id) setIds(key, ids => [...ids, id]);
     renderRules(); dirty();
     if (id && v === NEW) focusList(id);
-  } else if (t.classList.contains('listsel') && t.value === NEW) {
+  } else if (t.id === 'copyFrom') {
+    const src = t.value;
+    if (!src) return;
+    if (!confirm(`用「${src}」的规则替换「${topSel}」现在的规则？\n（复制过来以后还可以再改，点「保存」才生效）`)) { t.value = ''; return; }
     rules = collect();
-    const id = newList();
-    if (id) rules[t.id] = id;
+    rules.sets[topSel] = JSON.parse(JSON.stringify(rules.sets[src]));
     renderRules(); dirty();
-    if (id) focusList(id);
   } else if (t.classList.contains('wl-name')) {
     rules = collect(); renderRules(); dirty();  // 改名后各处标签跟着变
   } else dirty();
 });
 $('rulesCard').addEventListener('input', e => { if (e.target.matches('input, textarea')) dirty(); });
+$('rulesCard').addEventListener('toggle', () => saveUi({rules_open: $('rulesCard').open}));
+
+// 选类别：规则和列表一起切换，记下来，下次打开还是这个类别
+function selectTop(t) {
+  if (rules) rules = collect();
+  topSel = t;
+  saveUi({filter_top: t});
+  renderRules();
+  load();
+}
+function saveUi(part) { api('PUT', '/api/ui-state', part).catch(() => {}); }
 
 async function loadRules() {
   rules = await api('GET', '/api/filter/rules');
   tops = rules.tops;
+  if (!tops.includes(topSel)) topSel = tops[0] || '';  // 没选过或那个类别删掉了：选第一个
   renderRules();
 }
 
@@ -391,13 +426,12 @@ async function saveAndRun() {
 async function runOnly() { $('exportMsg').textContent = '正在筛选…'; await api('POST', '/api/filter/run'); $('exportMsg').textContent = ''; load(); }
 
 // ---------- 列表 ----------
+const setOf = c => rules.sets[c.top_category] || {};
 function statLine(c) {
-  if (rules.min_videos_on && c.n_videos < rules.min_videos) return '<span class="hint">样本太少</span>';
+  const st = setOf(c);
+  if (st.min_videos_on && c.n_videos < st.min_videos) return '<span class="hint">样本太少</span>';
   const parts = [];
-  const p = (label, v, k, on) => { if (v != null) parts.push(`<span class="${on && v > rules[k] ? 'over' : ''}">${label} ${v}%</span>`); };
-  p('无关', c.unrelated_ratio, 'unrelated_max', rules.unrelated_on);
-  p('国产', c.domestic_ratio, 'domestic_max', rules.domestic_on);
-  p('鉴宝', c.jianbao_ratio, 'jianbao_max', rules.jianbao_on);
+  if (c.unrelated_ratio != null) parts.push(`<span class="${st.unrelated_on && c.unrelated_ratio > st.unrelated_max ? 'over' : ''}">无关 ${c.unrelated_ratio}%</span>`);
   for (const [k, v] of Object.entries(c.custom_stats || {})) parts.push(`<span style="color:var(--violet)">${esc(k)} ${esc(v)}</span>`);
   return parts.join('<br>');
 }
@@ -408,14 +442,17 @@ function expCell(c) {
   return c.decision === '通过' ? '<span class="exp new">待导出</span>' : '<span class="hint">—</span>';
 }
 async function load() {
-  const d = await api('GET', '/api/filter/list?' + new URLSearchParams({decision: view, q: $('q').value.trim(), manual: manualOnly ? '1' : ''}));
+  const d = await api('GET', '/api/filter/list?' + new URLSearchParams({decision: view, q: $('q').value.trim(), manual: manualOnly ? '1' : '', top: topSel}));
   const s = d.summary;
   if (s['未筛选']) { await runOnly(); return; }  // 有新抓全的频道还没筛选过，自动跑一次
-  $('crawlMsg').innerHTML = `频道已抓全 <b>${s['已抓全']}</b> 个，参加筛选；还有 <b>${s['未抓全']}</b> 个没抓全，不参加筛选，下次采集会继续展开。`;
+  $('topTabs').innerHTML = tops.map(t => `<button data-top="${esc(t)}" class="${topSel === t ? 'on' : ''}">${esc(t)} ${d.top_counts[t] || 0}</button>`).join('');
+  $('topTabs').querySelectorAll('button').forEach(b => b.onclick = () => selectTop(b.dataset.top));
+  $('crawlMsg').innerHTML = `「${esc(topSel)}」：频道已抓全 <b>${s['已抓全']}</b> 个，参加筛选；还有 <b>${s['未抓全']}</b> 个没抓全，不参加筛选，下次采集会继续展开。`;
   const tabs = [['通过', '入选', s['通过']], ['淘汰', '筛掉', s['淘汰']], ['待定', '待定', s['待定']],
                 ['manual', '手动改过', s['手动']], ['', '全部', s['通过'] + s['淘汰'] + s['待定']]];
   $('tabs').innerHTML = tabs.map(([k, t, n]) => `<button data-k="${k}" class="${(k === 'manual' ? manualOnly : !manualOnly && view === k) ? 'on' : ''}">${t} ${n}</button>`).join('');
-  $('exportBtn').textContent = $('incExported').checked ? `导出全部入选频道（${s['通过']}）` : `导出新入选频道（${s['待导出']}）`;
+  const which = `「${topSel}」的`;
+  $('exportBtn').textContent = $('incExported').checked ? `导出${which}全部入选频道（${s['通过']}）` : `导出${which}新入选频道（${s['待导出']}）`;
   $('tabs').querySelectorAll('button').forEach(b => b.onclick = () => {
     if (b.dataset.k === 'manual') { manualOnly = true; view = ''; } else { manualOnly = false; view = b.dataset.k; }
     load();
@@ -427,7 +464,7 @@ async function load() {
       <td><span class="badge b-${c.decision}">${LABEL[c.decision]}</span>${c.manual_decision ? `<span class="manual" title="自动判断为：${LABEL[c.auto_decision]}">手动</span>` : ''}</td>
       <td style="white-space:nowrap"><span class="up" data-mid="${c.mid}">${esc(c.name)}</span><a class="ext" href="${esc(c.url)}" target="_blank" title="打开B站主页">↗</a></td>
       <td>${c.decision === '通过' ? `<input class="name" data-mid="${c.mid}" value="${esc(c.channel_name || '')}">` : `<span class="hint">${esc(c.channel_name || '—')}</span>`}</td>
-      <td class="num ${rules.fans_on && c.fans > rules.fans_max ? 'over' : ''}">${fmt(c.fans)}</td>
+      <td class="num ${setOf(c).fans_on && c.fans > setOf(c).fans_max ? 'over' : ''}">${fmt(c.fans)}</td>
       <td class="cat" title="${esc(c.main_category)}">${esc(c.top_category)} › ${esc(last(c.main_category))}</td>
       <td class="num">${c.n_videos} / ${c.total_videos ?? '?'}</td>
       <td class="stats">${statLine(c)}</td>
@@ -462,7 +499,7 @@ async function openDrawer(mid) {
   $('dNewName').textContent = r.channel_name ? `新名字：${r.channel_name}` : '';
   $('dLink').href = `https://space.bilibili.com/${c.mid}`;
   $('dMeta').innerHTML = `<span>粉丝 ${fmt(c.fans)}</span><span>B站上视频 ${c.total_videos ?? '?'} 个</span><span>已抓到 ${detail.videos.length} 个</span>
-    <span>类别：${detail.categories.map(esc).join('；')}</span>`;
+    <span>类别：${detail.categories.map(esc).join('；')}</span><span>按「${esc(detail.top)}」的规则判断</span>`;
   $('dDecision').innerHTML = dec ? `<span class="badge b-${dec}">${LABEL[dec]}</span>${r.manual_decision ? `<span class="manual">手动（自动判断为 ${LABEL[r.auto_decision]}）</span>` : ''}
     <span class="msg" style="margin-left:6px">${esc(r.auto_reason || '')}</span>` : '<span class="msg">未筛选</span>';
   $('dNote').value = r.note || '';
@@ -473,7 +510,7 @@ async function openDrawer(mid) {
 }
 function renderVideos() {
   const v = detail.videos;
-  const tabs = [['all', '全部', () => true], ['un', '无关', x => !x.related], ['dom', '国产品牌', x => x.domestic], ['jb', '鉴宝', x => x.jianbao],
+  const tabs = [['all', '全部', () => true], ['un', '无关', x => !x.related],
     ...detail.title_rules.map(t => ['c:' + t.id, t.label, x => x.custom.some(y => y.id === t.id)])];
   $('dTabs').innerHTML = tabs.map(([k, t, f]) => `<button data-k="${esc(k)}" class="${dView === k ? 'on' : ''}">${esc(t)} ${v.filter(f).length}</button>`).join('');
   $('dTabs').querySelectorAll('button').forEach(b => b.onclick = () => { dView = b.dataset.k; renderVideos(); });
@@ -484,7 +521,6 @@ function renderVideos() {
     ${rows.map(x => `<tr>
       <td><a href="${esc(x.url)}" target="_blank">${esc(x.title)}</a></td>
       <td style="white-space:nowrap">${x.related ? `<span class="flag f-rel">相关：${esc(x.related)}</span>` : '<span class="flag f-un">无关</span>'}
-        ${x.domestic ? `<span class="flag f-dom">国产：${esc(x.domestic)}</span>` : ''}${x.jianbao ? `<span class="flag f-jb">鉴宝：${esc(x.jianbao)}</span>` : ''}
         ${x.custom.map(y => `<span class="flag f-cu">${esc(y.label)}：${esc(y.word)}</span>`).join('')}</td>
       <td class="num">${fmt(x.play)}</td><td style="white-space:nowrap;color:var(--muted)">${esc(x.pubdate)}</td>
     </tr>`).join('')}</table>`;
@@ -495,7 +531,7 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeDrawer(
 // ---------- 导出 ----------
 async function exportFiles() {
   try {
-    const r = await api('POST', '/api/filter/export', {include_exported: $('incExported').checked});
+    const r = await api('POST', '/api/filter/export', {include_exported: $('incExported').checked, top: topSel});
     const skip = r.skipped ? `（跳过以前导出过的 ${r.skipped} 个）` : '';
     if (!r.count) { $('exportMsg').textContent = '没有新的入选频道可以导出' + skip + '。要再导出一遍，勾选「也导出以前导出过的」。'; return; }
     $('exportMsg').innerHTML = `已导出 ${r.count} 个入选频道${skip}：<br>` + r.files.map(esc).join('<br>');
@@ -507,7 +543,12 @@ async function exportFiles() {
 let timer;
 $('q').oninput = () => { clearTimeout(timer); timer = setTimeout(load, 300); };
 $('incExported').onchange = load;
-(async () => { await loadRules(); load(); })();
+(async () => {
+  const ui = await api('GET', '/api/ui-state').catch(() => ({}));
+  topSel = ui.filter_top || '';
+  if (ui.rules_open) $('rulesCard').open = true;
+  await loadRules(); load();
+})();
 </script>
 </body>
 </html>

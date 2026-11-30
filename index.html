@@ -42,6 +42,20 @@
   .node .kw { color:var(--muted); font-size:12px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; max-width:260px; }
   .node .ops { visibility:hidden; margin-left:auto; display:flex; gap:4px; flex-shrink:0; }
   .collapsed > ul { display:none; }
+  .node .st { color:#9499a0; font-size:11px; white-space:nowrap; }
+  .node.cur { background:#fff0f4; }
+  .node.cur .name::after { content:" ● 采集中"; color:var(--pink); font-size:11px; font-weight:normal; }
+
+  /* 各类别进度 */
+  table.cats { width:100%; border-collapse:collapse; font-size:13px; }
+  table.cats th, table.cats td { padding:5px 6px; border-bottom:1px solid var(--line); text-align:right; white-space:nowrap; }
+  table.cats th:first-child, table.cats td:first-child { text-align:left; }
+  table.cats th { color:var(--muted); font-weight:normal; font-size:12px; }
+  table.cats tr.cur td { background:#fff0f4; }
+  table.cats td:last-child { white-space:normal; min-width:84px; }
+  table.cats .todo { color:#c25e00; }
+  table.cats .ok { color:#0b9b5e; }
+  table.cats .muted { color:#9499a0; }
 
   /* 设置 */
   .form { display:grid; grid-template-columns: 150px 1fr; gap:8px 12px; align-items:center; }
@@ -168,6 +182,8 @@
           <option value="3">30–60 分钟</option>
           <option value="4">60 分钟以上</option>
         </select></div>
+        <label>重新搜索搜过的关键词</label>
+        <div><input type="checkbox" id="research"><span class="note">不勾：以前搜过的关键词不再重搜，类别里新加的子类、关键词才搜（已经抓到的数据都保留）。想搜一遍最新的视频时再勾</span></div>
         <label>展开频道</label>
         <div><input type="checkbox" id="expand" checked><span class="note">打开搜到的 UP 主主页，列出其所有视频</span></div>
         <label>最多展开频道数</label>
@@ -190,7 +206,7 @@
       </div>
       <div class="actions">
         <button class="primary" id="btnStart" onclick="start()">开始抓取</button>
-        <button id="btnResume" onclick="resume()" disabled>继续上次采集</button>
+        <button id="btnResume" onclick="resume()" disabled title="在下面「各类别进度」里勾选这次要继续的类别">继续采集所选类别</button>
         <button id="btnStop" onclick="stop()" disabled>停止</button>
         <button onclick="exportNow()" title="把抓到的全部数据导出成 Excel 和 JSON，放在 output 文件夹">导出数据文件</button>
         <button onclick="openOutput()">打开结果文件夹</button>
@@ -198,6 +214,10 @@
       </div>
       <div class="resume" id="resumeBox" hidden></div>
       <div class="progress" id="progress"></div>
+    </section>
+    <section class="card">
+      <h2>各类别进度 <span class="hint">采集过、还没采完的类别可以勾选，点「继续采集所选类别」接着采</span></h2>
+      <div id="catTable" style="overflow-x:auto"></div>
     </section>
     <section class="card">
       <h2>运行日志</h2>
@@ -209,13 +229,16 @@
         <button onclick="checkUpdate()">检查更新</button>
         <button onclick="location.href = '/api/userdata/export'" title="把类别结构、筛选规则、词库存成一个文件（不含登录信息和抓到的数据）">导出设置</button>
         <button onclick="$('importFile').click()" title="选择导出的设置文件，或旧版程序目录里的 categories.json / filter_rules.json">导入设置</button>
+        <button onclick="exportFull()" title="数据库、类别、规则、筛选和导出记录、采集进度、导出过的文件，打包成一个 zip">导出全部数据（换电脑用）</button>
+        <button onclick="$('fullFile').click()" title="选择「导出全部数据」得到的 zip，换成和原来一模一样的状态">导入全部数据</button>
         <button onclick="api('POST', '/api/open-backups')">打开自动备份文件夹</button>
         <button onclick="$('zipFile').click()" title="连不上 GitHub 时，用别人发给你的程序 ZIP 更新">用 ZIP 文件更新</button>
         <button onclick="scanOld(false)" title="以前用旧版本建过类别、抓过数据，把它们搬到这个版本">从旧版本搬过来</button>
         <input type="file" id="importFile" accept=".json,application/json" hidden>
         <input type="file" id="zipFile" accept=".zip,application/zip" hidden>
+        <input type="file" id="fullFile" accept=".zip,application/zip" hidden>
       </div>
-      <div class="upd-msg" id="updMsg">每次修改类别或规则前，旧版本会自动备份到 data/backups（保留最近 50 份）。换电脑时先「导出设置」，在新电脑上「导入设置」。</div>
+      <div class="upd-msg" id="updMsg">每次修改类别或规则前，旧版本会自动备份到 data/backups（保留最近 50 份）。换电脑时，在旧电脑上「导出全部数据」，在新电脑上「导入全部数据」，抓到的数据、筛选结果、导出记录、采集进度都和原来一样。只想带类别和规则，用「导出设置 / 导入设置」。</div>
     </section>
   </div>
 </main>
@@ -261,12 +284,13 @@ function descendants(n) { return [n, ...n.children.flatMap(descendants)]; }
 function renderTree() {
   const html = (nodes, depth) => '<ul>' + nodes.map(n => `
     <li class="${collapsed.has(n.id) ? 'collapsed' : ''}">
-      <div class="node">
+      <div class="node" data-node="${n.id}">
         <span class="toggle" onclick="toggle('${n.id}')">${n.children.length ? (collapsed.has(n.id) ? '▸' : '▾') : ''}</span>
         <input type="checkbox" ${checked.has(n.id) ? 'checked' : ''} onchange="check('${n.id}', this.checked)">
         <span class="lv">${depth}级</span>
         <span class="name">${esc(n.name)}</span>
         <span class="kw" title="${esc(n.keywords.join('、'))}">${n.keywords.length ? esc(n.keywords.join('、')) : '（用类别名搜索）'}</span>
+        <span class="st" data-st="${n.id}">${stText(n.id)}</span>
         <span class="ops">
           ${depth < MAX_DEPTH ? `<button class="mini" onclick="addNode('${n.id}')">＋子类</button>` : ''}
           <button class="mini" onclick="editNode('${n.id}')">编辑</button>
@@ -276,15 +300,74 @@ function renderTree() {
       ${n.children.length ? html(n.children, depth + 1) : ''}
     </li>`).join('') + '</ul>';
   $('tree').innerHTML = tree.length ? html(tree, 1) : '<p style="color:var(--muted)">还没有类别，点「添加主类别」开始。</p>';
+  markCurrent();
 }
+// 每个类别旁边的小字：关键词搜了多少、频道抓全多少
+let catStats = {}, curCat = '';
+function stText(id) {
+  const c = catStats[id];
+  if (!c || (!c.kw_done && !c.channels)) return '';
+  return `搜 ${c.kw_done}/${c.kw} · 频道 ${c.ch_done}/${c.channels}`;
+}
+function markCurrent() {
+  document.querySelectorAll('.node[data-node]').forEach(el => {
+    const c = catStats[el.dataset.node];
+    el.classList.toggle('cur', !!(curCat && c && c.path === curCat));
+  });
+}
+function showCatStats(s) {
+  catStats = s.cats || {};
+  curCat = s.running ? (s.category || '') : '';
+  document.querySelectorAll('[data-st]').forEach(el => el.textContent = stText(el.dataset.st));
+  markCurrent();
+  const cp = s.checkpoint, todo = Object.fromEntries((cp.tops || []).map(t => [t.id, t]));
+  for (const id of Object.keys(resumeSel)) if (!todo[id]) delete resumeSel[id];
+  for (const id in todo) if (!(id in resumeSel)) resumeSel[id] = true;
+  const rows = tree.map(t => {
+    const c = catStats[t.id];
+    if (!c) return '';
+    const left = todo[t.id] ? [todo[t.id].todo_kw && `${todo[t.id].todo_kw} 个关键词`, todo[t.id].todo_ch && `${todo[t.id].todo_ch} 个频道`].filter(Boolean).join('、') : '';
+    const state = !c.started ? '<span class="muted">没采过</span>' : left ? `<span class="todo">还剩 ${left}</span>` : '<span class="ok">采完了</span>';
+    const cur = curCat && (curCat === c.path || curCat.startsWith(c.path + ' > '));
+    return `<tr class="${cur ? 'cur' : ''}">
+      <td>${todo[t.id] ? `<input type="checkbox" data-top="${t.id}" ${resumeSel[t.id] ? 'checked' : ''} ${s.running ? 'disabled' : ''}> ` : ''}<b>${esc(t.name)}</b>${cur ? ' <span style="color:var(--pink)">● 采集中</span>' : ''}</td>
+      <td>${c.kw_done}/${c.kw}</td><td>${c.videos}</td><td>${c.ch_done}/${c.channels}</td>
+      <td>${c.pass} / ${c.out} / ${c.wait}</td><td>${state}</td></tr>`;
+  }).join('');
+  $('catTable').innerHTML = `<table class="cats"><tr><th>类别</th><th>关键词 已搜/总数</th><th>搜到视频</th><th>频道 抓全/总数</th><th>入选 / 筛掉 / 待定</th><th>状态</th></tr>${rows}</table>`;
+  $('catTable').querySelectorAll('[data-top]').forEach(b => b.onchange = () => { resumeSel[b.dataset.top] = b.checked; showCheckpoint(lastStatus); });
+}
+const resumeSel = {};
 
 function check(id, on) {  // 勾选父类会连带勾选所有子类
   for (const d of descendants(find(id).node)) on ? checked.add(d.id) : checked.delete(d.id);
-  renderTree();
+  renderTree(); saveUi();
 }
-function checkAll(on) { tree.flatMap(descendants).forEach(n => on ? checked.add(n.id) : checked.delete(n.id)); renderTree(); }
-function toggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); renderTree(); }
-function expandAll(on) { tree.flatMap(descendants).forEach(n => on ? collapsed.delete(n.id) : collapsed.add(n.id)); renderTree(); }
+function checkAll(on) { tree.flatMap(descendants).forEach(n => on ? checked.add(n.id) : checked.delete(n.id)); renderTree(); saveUi(); }
+function toggle(id) { collapsed.has(id) ? collapsed.delete(id) : collapsed.add(id); renderTree(); saveUi(); }
+function expandAll(on) { tree.flatMap(descendants).forEach(n => on ? collapsed.delete(n.id) : collapsed.add(n.id)); renderTree(); saveUi(); }
+
+// ---------- 记住页面状态（勾选、收起、抓取设置），存在 data/ui_state.json ----------
+const OPT_IDS = ['pages', 'order', 'days', 'duration', 'research', 'expand', 'max_channels', 'max_videos', 'skip_done',
+                 'interval', 'time_limit_on', 'time_limit', 'rest_min', 'auto_continue'];
+let uiReady = false, uiTimer = null;
+function saveUi() {
+  if (!uiReady) return;
+  clearTimeout(uiTimer);
+  uiTimer = setTimeout(() => {
+    const opts = Object.fromEntries(OPT_IDS.map(id => [id, $(id).type === 'checkbox' ? $(id).checked : $(id).value]));
+    api('PUT', '/api/ui-state', {checked: [...checked], collapsed: [...collapsed], opts}).catch(() => {});
+  }, 400);
+}
+function applyUi(u) {
+  (u.checked || []).forEach(id => checked.add(id));
+  if (u.collapsed) { collapsed.clear(); u.collapsed.forEach(id => collapsed.add(id)); }
+  for (const [id, v] of Object.entries(u.opts || {})) {
+    if (!$(id)) continue;
+    if ($(id).type === 'checkbox') $(id).checked = !!v; else $(id).value = v;
+  }
+}
+OPT_IDS.forEach(id => $(id).addEventListener('change', saveUi));
 
 let dlgCtx = null;
 function openDlg(title, name, kws, ctx) {
@@ -310,7 +393,11 @@ async function saveDlg() {
   if (dlgCtx.mode === 'add') {
     if (!kws.length) kws = [name];
     const node = {id: Math.random().toString(16).slice(2, 10), name, keywords: kws, children: []};
-    if (dlgCtx.parentId) { const p = find(dlgCtx.parentId); p.node.children.push(node); collapsed.delete(p.node.id); }
+    if (dlgCtx.parentId) {
+      const p = find(dlgCtx.parentId); p.node.children.push(node); collapsed.delete(p.node.id);
+      if (checked.has(p.node.id)) checked.add(node.id);  // 父类勾着的，新子类也勾上
+      saveUi();
+    }
     else tree.push(node);
   } else {
     const n = find(dlgCtx.id).node; n.name = name; n.keywords = kws;
@@ -388,13 +475,11 @@ function limitOpts() {
 let cpState = null;
 async function start() {
   if (!checked.size) return alert('请先勾选要搜索的类别');
-  if (cpState && cpState.resumable &&
-      !confirm('上次的采集还没完成（' + cpState.resume_desc + '）。\n开始新的采集会放弃上次的进度（已经抓到的数据不会丢）。\n\n要接着上次抓，请点「取消」，再点「继续上次采集」。')) return;
   const opts = {
     ...limitOpts(),
     node_ids: [...checked],
     pages: +$('pages').value, order: $('order').value, days: +$('days').value,
-    duration: +$('duration').value, expand_channels: $('expand').checked,
+    duration: +$('duration').value, expand_channels: $('expand').checked, research: $('research').checked,
     max_channels: +$('max_channels').value, max_videos: +$('max_videos').value,
     skip_done: $('skip_done').checked, interval: +$('interval').value,
   };
@@ -402,7 +487,9 @@ async function start() {
   catch (e) { alert(e.message); }
 }
 async function resume() {
-  try { await api('POST', '/api/resume', limitOpts()); poll(); }
+  const top_ids = Object.keys(resumeSel).filter(id => resumeSel[id]);
+  if (!top_ids.length) return alert('请在「各类别进度」里勾选要继续采集的类别');
+  try { await api('POST', '/api/resume', {...limitOpts(), top_ids}); poll(); }
   catch (e) { alert(e.message); }
 }
 async function stop() { await api('POST', '/api/stop'); poll(); }
@@ -413,7 +500,8 @@ function showCheckpoint(s) {
   const rest = cp.next_allowed - s.now;
   const box = $('resumeBox');
   const parts = [];
-  if (cp.resumable && !s.running) parts.push(`上次没采完：${esc(cp.resume_desc)}。点「继续上次采集」从这里接着抓。`);
+  if (cp.resumable && !s.running) parts.push(`还没采完的类别：${cp.tops.map(t => esc(t.name)).join('、')}。在下面「各类别进度」里勾选这次要采的，点「继续采集所选类别」` +
+                                            (cp.resume_desc ? `（${esc(cp.resume_desc)}，会从这里接着抓）` : '') + '。');
   if (rest > 0 && !s.running) parts.push(cp.auto_at ? `休息中，<b>${hm(cp.auto_at)}</b> 自动继续（还有 ${mmss(cp.auto_at - s.now)}）。点「停止」可以取消自动继续。`
                                                  : `休息中，<b>${hm(cp.next_allowed)}</b> 以后才能再次采集（还有 ${mmss(rest)}）。`);
   box.hidden = !parts.length;
@@ -421,7 +509,7 @@ function showCheckpoint(s) {
   box.innerHTML = parts.join('<br>');
   const resting = rest > 0;
   $('btnStart').disabled = s.running || resting;
-  $('btnResume').disabled = s.running || resting || !cp.resumable;
+  $('btnResume').disabled = s.running || resting || !cp.resumable || !Object.values(resumeSel).some(Boolean);
   $('btnStop').disabled = !s.running && !cp.auto_at;
   $('btnStop').textContent = !s.running && cp.auto_at ? '取消自动继续' : '停止';
 }
@@ -464,6 +552,27 @@ $('importFile').onchange = async e => {
   if (!confirm(`用「${f.name}」里的设置替换现在的设置？\n现在的设置会先自动备份，在「打开自动备份文件夹」里能找到。`)) return;
   try { const r = await api('POST', '/api/userdata/import', data); alert('已导入：\n' + r.done.join('\n')); location.reload(); }
   catch (e) { alert(e.message); }
+};
+
+function exportFull() {
+  const login = confirm('要把 B站登录状态也一起带上吗？\n\n点「确定」：新电脑上不用重新扫码，但这个文件就相当于你的登录凭证，不要发给别人。\n点「取消」：不带登录状态，到新电脑上再扫码登录一次。');
+  $('updMsg').textContent = '正在打包全部数据，数据多的话要等十几秒到一分钟，打包好浏览器会自动下载（zip 文件）…';
+  location.href = '/api/fulldata/export' + (login ? '?login=1' : '');
+}
+$('fullFile').onchange = async e => {
+  const f = e.target.files[0];
+  e.target.value = '';
+  if (!f) return;
+  if (!confirm(`用「${f.name}」里的数据，替换这台电脑上现在的全部数据？\n\n包括抓到的视频和频道、筛选结果、导出记录、类别、规则、采集进度。\n现在的数据会先自动备份到 data/backups。`)) return;
+  $('updMsg').textContent = `正在导入（${(f.size / 1048576).toFixed(0)} MB），请等一会儿，不要关闭页面…`;
+  $('updMsg').scrollIntoView({behavior: 'smooth', block: 'center'});
+  try {
+    const r = await fetch('/api/fulldata/import', {method: 'POST', headers: {'Content-Type': 'application/zip'}, body: f});
+    const j = await r.json();
+    if (!r.ok) throw new Error(j.error || r.statusText);
+    alert(`导入好了（这份数据导出于 ${j.exported_at}）：\n· ` + j.done.join('\n· '));
+    location.reload();
+  } catch (err) { $('updMsg').textContent = err.message; alert(err.message); }
 };
 
 function gotoUpdate() { $('updMsg').scrollIntoView({behavior: 'smooth', block: 'center'}); checkUpdate(); }
@@ -533,13 +642,14 @@ async function migrateOld(path) {
   } catch (e) { alert(e.message); scanOld(false); }
 }
 
-let lastLogLen = -1;
+let lastLogLen = -1, lastStatus = null;
 async function poll() {
   try {
-    const s = await api('GET', '/api/status');
+    const s = lastStatus = await api('GET', '/api/status');
     $('stats').textContent = `视频 ${s.stats.videos} · 搜索命中 ${s.stats.hits} · 频道 ${s.stats.channels}（已抓全 ${s.stats.channels_done}，没抓全 ${s.stats.channels - s.stats.channels_done}）`;
-    $('phase').textContent = s.running ? `● ${s.phase}` : s.phase;
+    $('phase').textContent = s.running ? `● ${s.phase}` + (s.category ? `：${s.category}` : '') : s.phase;
     $('progress').textContent = s.running ? s.progress : exportMsg;
+    showCatStats(s);
     showCheckpoint(s);
     const log = $('log');
     if (s.logs.length !== lastLogLen || s.running) {
@@ -553,7 +663,10 @@ async function poll() {
 
 (async () => {
   tree = await api('GET', '/api/categories');
-  tree.flatMap(descendants).forEach(n => { if (n.children.length && tree.indexOf(n) < 0) collapsed.add(n.id); });
+  const ui = await api('GET', '/api/ui-state').catch(() => ({}));
+  if (!ui.collapsed) tree.flatMap(descendants).forEach(n => { if (n.children.length && tree.indexOf(n) < 0) collapsed.add(n.id); });
+  applyUi(ui);
+  uiReady = true;
   renderTree();
   checkLogin();
   autoCheckUpdate();

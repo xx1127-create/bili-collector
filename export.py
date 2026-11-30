@@ -1,6 +1,7 @@
 """把数据库导出成 Excel（给人看）和 JSON（给 Claude 读，按频道分组）。"""
 import json
 import os
+import re
 import time
 
 from openpyxl import Workbook, load_workbook
@@ -120,30 +121,26 @@ def _rule_words(r, c):
     return " 或 ".join(parts)
 
 
-def rule_summary(r):
-    """把启用的规则写成一句句人话"""
+def rule_summary(r, top):
+    """把一个主类别启用的规则写成一句句人话"""
+    st = r["sets"].get(top) or {}
     out = []
-    if r["unrelated_on"]:
-        out.append(f"无关视频 ≤ {r['unrelated_max']}%")
-    if r["domestic_on"]:
-        out.append(f"{r['domestic_scope']}类国产品牌视频 ≤ {r['domestic_max']}%")
-    if r["jianbao_on"]:
-        out.append(f"{r['jianbao_scope']}类鉴宝视频 ≤ {r['jianbao_max']}%")
-    if r["fans_on"]:
-        out.append(f"粉丝 ≤ {r['fans_max']}")
+    if st.get("unrelated_on"):
+        out.append(f"无关视频 ≤ {st['unrelated_max']}%")
+    if st.get("fans_on"):
+        out.append(f"粉丝 ≤ {st['fans_max']}")
     fields = {"fans": "粉丝数", "total_videos": "视频总数", "days_since_update": "停更天数", "avg_play": "平均播放量",
               "low_res": "低于720P的视频占比(%)"}
-    for c in r["custom_rules"]:
+    for c in st.get("custom_rules", []):
         if not c["enabled"]:
             continue
-        scope = f"{c['scope']}类频道" if c["scope"] else "所有频道"
         op = {">": "超过", "<": "低于"}[c["op"]]
         if c["type"] == "title_ratio":
-            out.append(f"{c['label']}：{scope}标题含 {_rule_words(r, c)} 里的词的视频{op} {c['value']}% 则筛掉")
+            out.append(f"{c['label']}：标题含 {_rule_words(r, c)} 里的词的视频{op} {c['value']}% 则筛掉")
         elif c["type"] == "name_contains":
-            out.append(f"{c['label']}：{scope}频道名含 {_rule_words(r, c)} 里的词则筛掉")
+            out.append(f"{c['label']}：频道名含 {_rule_words(r, c)} 里的词则筛掉")
         else:
-            out.append(f"{c['label']}：{scope}{fields[c['field']]}{op} {c['value']:g} 则筛掉")
+            out.append(f"{c['label']}：{fields[c['field']]}{op} {c['value']:g} 则筛掉")
     return out or ["（没有启用任何规则）"]
 
 
@@ -156,30 +153,27 @@ def _free_name(out_dir, stem, ext):
     return os.path.join(out_dir, name)
 
 
-def export_review(reviewer, store, out_dir, template_path, max_titles=300, include_exported=False):
+def export_review(reviewer, store, out_dir, template_path, max_titles=300, include_exported=False, top=""):
     """导出两个文件：给 AI 复核的 Markdown，和按标准模版填好的 Excel。只包含「入选」的频道；
-    默认跳过以前导出过的，导出后给这些频道记上导出时间和文件名。"""
+    默认跳过以前导出过的，导出后给这些频道记上导出时间和文件名。top 不为空时只导出这个主类别的。"""
     os.makedirs(out_dir, exist_ok=True)
-    day = time.strftime("%Y%m%d")
-    rows = reviewer.list(decision="通过", new_only=not include_exported)
-    skipped = 0 if include_exported else reviewer.summary()["通过"] - len(rows)
+    day = (re.sub(r'[\\/:*?"<>|\s]+', "_", top) + "_" if top else "") + time.strftime("%Y%m%d")
+    rows = reviewer.list(decision="通过", new_only=not include_exported, top=top)
+    skipped = 0 if include_exported else reviewer.summary(top)["通过"] - len(rows)
     if not rows:
         return {"files": [], "count": 0, "skipped": skipped}
     r = reviewer.rules()
 
     # 1) 给 AI 审查
     lines = [f"# B站频道复核清单（{time.strftime('%Y-%m-%d %H:%M')}）", "", AI_PROMPT,
-             "初筛时启用的规则：" + "；".join(rule_summary(r)) + "。",
-             f"共 {len(rows)} 个频道。", ""]
+             *[f"初筛时「{t}」类频道启用的规则：" + "；".join(rule_summary(r, t)) + "。"
+               for t in ([top] if top else sorted({c["top_category"] for c in rows}))],
+             (f"类别：{top}。" if top else "") + f"共 {len(rows)} 个频道。", ""]
     for i, c in enumerate(rows, 1):
         vids = store.q("SELECT title FROM videos WHERE mid = ? ORDER BY pubdate DESC", (c["mid"],))
         cats = store.q("""SELECT DISTINCT h.category FROM hits h JOIN videos v ON v.bvid = h.bvid
                           WHERE v.mid = ?""", (c["mid"],))
         stats = [f"无关 {c['unrelated_ratio']}%"] if c["unrelated_ratio"] is not None else []
-        if c["domestic_ratio"] is not None:
-            stats.append(f"国产品牌 {c['domestic_ratio']}%")
-        if c["jianbao_ratio"] is not None:
-            stats.append(f"鉴宝 {c['jianbao_ratio']}%")
         stats += [f"{k} {v}" for k, v in c["custom_stats"].items()]
         lines += [f"## {i}. {c['name']}（新名字：{c['channel_name'] or c['name']}）",
                   f"- 主页：{c['url']}",

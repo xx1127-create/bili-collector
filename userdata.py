@@ -12,6 +12,7 @@ import os
 import shutil
 import sqlite3
 import time
+import zipfile
 from urllib.request import pathname2url
 
 BACKUP_KEEP = 50
@@ -76,7 +77,8 @@ def import_bundle(data, categories, reviewer):
         tree = data
     elif isinstance(data, dict) and data.get("kind") == "settings":
         tree, rules = data.get("categories"), data.get("filter_rules")
-    elif isinstance(data, dict) and ("custom_rules" in data or "related_words" in data or "word_lists" in data):
+    elif isinstance(data, dict) and ("sets" in data or "custom_rules" in data or "related_words" in data
+                                     or "word_lists" in data):
         rules = data
     else:
         raise ValueError("认不出这个文件：请选择从这里导出的设置文件，或旧版的 categories.json / filter_rules.json")
@@ -85,9 +87,11 @@ def import_bundle(data, categories, reviewer):
         categories.set_tree(tree)
         done.append(f"类别结构（{len(tree)} 个主类别）")
     if rules is not None:
-        r = reviewer.normalize(rules)
-        reviewer.save_rules({**reviewer.rules(), **r})
-        done.append(f"筛选规则和词库（{len(r.get('word_lists', []))} 个词表，{len(r.get('custom_rules', []))} 条自定义规则）")
+        r = reviewer.normalize(rules, reviewer.top_categories())
+        cur = reviewer.rules()
+        reviewer.save_rules({"word_lists": r["word_lists"], "sets": {**cur["sets"], **r["sets"]}})
+        n = sum(len(st["custom_rules"]) for st in r["sets"].values())
+        done.append(f"筛选规则和词库（{len(r['sets'])} 个类别的规则，{len(r['word_lists'])} 个词表，{n} 条自定义规则）")
     return done
 
 
@@ -110,7 +114,9 @@ def old_files(d):
             "db": _first(j(d, "data", "bili.db")),
             "settings": _first(j(d, "data", "settings.json")),
             "crawl_state": _first(j(d, "data", "crawl_state.json")),
-            "backups": _first(j(d, "data", "backups"))}
+            "ui_state": _first(j(d, "data", "ui_state.json")),
+            "backups": _first(j(d, "data", "backups")),
+            "output": _first(j(d, "output"))}
 
 
 def is_install(d):
@@ -183,12 +189,18 @@ def find_old(base):
     return sorted((describe(p) for p in found), key=lambda i: i["modified"], reverse=True)
 
 
-def migrate_from(d, store, categories, reviewer, job, data_dir):
+def migrate_from(d, store, categories, reviewer, job, data_dir, out_dir):
     """把旧版本文件夹 d 里的设置和数据复制到这个版本。现在的设置和数据库先备份。返回搬了什么。"""
     if not is_install(d):
         raise ValueError("这个文件夹里没有找到采集器的设置或数据")
     if os.path.realpath(d) == os.path.realpath(os.path.dirname(os.path.abspath(__file__))):
         raise ValueError("这就是现在正在用的这个版本")
+    return restore(d, store, categories, reviewer, job, data_dir, out_dir, "搬旧版本前")
+
+
+def restore(d, store, categories, reviewer, job, data_dir, out_dir, why):
+    """用 d 里的 data/（和 output/）替换现在的设置和数据：搬旧版本、导入全部数据都用它。
+    现在的数据库先整个备份到 data/backups，设置文件保存时也会自动备份。返回搬了什么。"""
     f, done = old_files(d), []
     for key in ("categories", "rules"):
         if f[key]:
@@ -198,7 +210,7 @@ def migrate_from(d, store, categories, reviewer, job, data_dir):
         bdir = os.path.join(data_dir, "backups")
         os.makedirs(bdir, exist_ok=True)
         if store.stats()["videos"]:  # 现在这个版本里已经有数据，先整个备份
-            dst = sqlite3.connect(os.path.join(bdir, f"bili_搬旧版本前_{time.strftime('%Y%m%d-%H%M%S')}.db"))
+            dst = sqlite3.connect(os.path.join(bdir, f"bili_{why}_{time.strftime('%Y%m%d-%H%M%S')}.db"))
             with store.lock:
                 store.db.backup(dst)
             dst.close()
@@ -216,9 +228,19 @@ def migrate_from(d, store, categories, reviewer, job, data_dir):
         os.chmod(dst, 0o600)
         done.append("B站登录状态")
     if f["crawl_state"]:
-        shutil.copy2(f["crawl_state"], os.path.join(data_dir, "crawl_state.json"))
-        job.cp = job._load_cp()
-        done.append("采集进度（可以「继续上次采集」）")
+        with open(f["crawl_state"], encoding="utf-8") as fp:
+            cp = json.load(fp)
+        cp.pop("auto_at", None)    # 别的电脑上安排的自动继续、休息时间不带过来
+        cp.pop("next_allowed", None)
+        job._cancel_auto()
+        job.cp = cp
+        job._upgrade_cp()
+        job._save_cp()
+        job._stats = None
+        done.append("采集进度（可以「继续采集」）")
+    if f["ui_state"]:
+        shutil.copy2(f["ui_state"], os.path.join(data_dir, "ui_state.json"))
+        done.append("类别树的勾选和抓取设置")
     if f["backups"]:
         n = 0
         for p in glob.glob(os.path.join(f["backups"], "*")):
@@ -228,5 +250,76 @@ def migrate_from(d, store, categories, reviewer, job, data_dir):
                 shutil.copy2(p, dst)
                 n += 1
         if n:
-            done.append(f"旧版本的自动备份 {n} 份")
+            done.append(f"自动备份 {n} 份")
+    if f["output"] and os.path.realpath(f["output"]) != os.path.realpath(out_dir):
+        n = 0
+        for p in glob.glob(os.path.join(f["output"], "*")):
+            dst = os.path.join(out_dir, os.path.basename(p))
+            if os.path.isfile(p) and not os.path.exists(dst):
+                os.makedirs(out_dir, exist_ok=True)
+                shutil.copy2(p, dst)
+                n += 1
+        if n:
+            done.append(f"导出过的结果文件 {n} 个")
     return done
+
+
+# ---------- 导出 / 导入全部数据（换电脑用） ----------
+# 一个 zip：data/ 里的数据库、类别、规则、采集进度、勾选状态、自动备份（可选带上登录状态），加上 output/ 里导出过的文件。
+FULL_KIND = "B站采集器全部数据"
+
+
+def export_full(zip_path, store, data_dir, out_dir, with_login=False):
+    tmp_db = zip_path + ".db"
+    dst = sqlite3.connect(tmp_db)
+    with store.lock:
+        store.db.backup(dst)  # 正在采集也能导出：SQLite 备份拿到的是一份完整的快照
+    dst.close()
+    s = store.stats()
+    manifest = {"kind": FULL_KIND, "version": 1, "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                "videos": s["videos"], "channels": s["channels"], "login": with_login}
+    try:
+        with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+            z.writestr("manifest.json", json.dumps(manifest, ensure_ascii=False, indent=2))
+            z.write(tmp_db, "data/bili.db")
+            names = ["categories.json", "filter_rules.json", "crawl_state.json", "ui_state.json"]
+            for name in names + (["settings.json"] if with_login else []):
+                p = os.path.join(data_dir, name)
+                if os.path.exists(p):
+                    z.write(p, f"data/{name}")
+            for p in glob.glob(os.path.join(data_dir, "backups", "*.json")):
+                z.write(p, f"data/backups/{os.path.basename(p)}")
+            for p in glob.glob(os.path.join(out_dir, "*")):
+                if os.path.isfile(p):
+                    z.write(p, f"output/{os.path.basename(p)}")
+    finally:
+        os.remove(tmp_db)
+    return manifest
+
+
+def import_full(zip_path, work_dir, store, categories, reviewer, job, data_dir, out_dir):
+    """导入 export_full 导出的 zip。现在的数据先备份。返回导入了什么。"""
+    try:
+        z = zipfile.ZipFile(zip_path)
+    except zipfile.BadZipFile:
+        raise ValueError("这不是有效的数据文件（应该是「导出全部数据」得到的 .zip）")
+    with z:
+        try:
+            manifest = json.loads(z.read("manifest.json"))
+        except (KeyError, ValueError):
+            manifest = {}
+        if manifest.get("kind") != FULL_KIND:
+            raise ValueError("这个 zip 不是「导出全部数据」得到的文件（如果是程序更新包，请用「用 ZIP 文件更新」）")
+        shutil.rmtree(work_dir, ignore_errors=True)
+        for info in z.infolist():
+            parts = info.filename.split("/")
+            if info.is_dir() or parts[0] not in ("data", "output") or ".." in parts or len(parts) > 3:
+                continue
+            z.extract(info, work_dir)
+    if not os.path.exists(os.path.join(work_dir, "data", "bili.db")):
+        raise ValueError("数据文件里没有数据库")
+    try:
+        done = restore(work_dir, store, categories, reviewer, job, data_dir, out_dir, "导入数据前")
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+    return manifest, done

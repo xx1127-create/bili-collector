@@ -34,6 +34,8 @@ class Job:
         self.logs = collections.deque(maxlen=800)
         self.state = {"running": False, "phase": "空闲", "progress": ""}
         self.cp = self._load_cp()
+        self._upgrade_cp()
+        self._stats = None
         self.time_up = False
         self.user_stopped = False
         self.auto_timer = None
@@ -65,23 +67,112 @@ class Job:
             json.dump(self.cp, f, ensure_ascii=False)
         os.replace(tmp, self.state_path)
 
+    def _upgrade_cp(self):
+        """旧版本的断点只记一轮采集（phase / done_keywords）。现在关键词搜没搜过记在数据库里，
+        断点里记「采集过哪些类别」（started），可以分类别继续。"""
+        cp = self.cp
+        if "phase" not in cp:
+            return
+        if cp.get("search"):  # 搜到一半的关键词，数据库升级时按「有结果」算成了搜过，改回没搜完
+            self.store.unmark_searched(cp["search"]["kw"])
+        started = set(cp.get("started") or (cp.get("opts") or {}).get("node_ids", []))
+        # 以前几轮采集过的类别没有记录：关键词搜过的类别都算采集过
+        searched = self.store.searched()
+
+        def walk(nodes, path):
+            for n in nodes:
+                p = " > ".join(path + [n["name"]])
+                if any((k, p) in searched for k in n["keywords"] or [n["name"]]):
+                    started.add(n["id"])
+                walk(n["children"], path + [n["name"]])
+        walk(self.categories.tree, [])
+        cp["started"] = sorted(started)
+        cp.pop("phase", None)
+        self._save_cp()
+
+    def cat_stats(self, max_age=2.0):
+        """每个类别（含下级）的采集情况：关键词搜了多少、搜到多少视频和频道、抓全多少、筛选结果，
+        以及采集过的类别还剩多少没做（todo_kw / todo_ch）。结果缓存 max_age 秒。"""
+        if self._stats and time.time() - self._stats[0] < max_age:
+            return self._stats[1]
+        q = self.store.q
+        searched = self.store.searched()
+        started = set(self.cp.get("started", []))
+        status = {r["mid"]: r["status"] for r in q("SELECT mid, status FROM channels")}
+        decision = {}
+        if q("SELECT 1 FROM sqlite_master WHERE name = 'reviews'"):
+            decision = {r["mid"]: r["d"] for r in q(
+                "SELECT mid, COALESCE(manual_decision, auto_decision) d FROM reviews")}
+        path_m, path_v = collections.defaultdict(set), collections.defaultdict(set)
+        for r in q("SELECT h.category c, h.bvid b, v.mid m FROM hits h JOIN videos v ON v.bvid = h.bvid"):
+            path_m[r["c"]].add(r["m"])
+            path_v[r["c"]].add(r["b"])
+        out = {}
+
+        def walk(nodes, path):
+            """返回这些节点合起来的 (关键词, 频道, 视频, 采集过的关键词, 采集过的频道)"""
+            acc = [set(), set(), set(), set(), set()]
+            for n in nodes:
+                p = path + [n["name"]]
+                ps = " > ".join(p)
+                own_kw = {(k, ps) for k in n["keywords"] or [n["name"]]}
+                kw, m, v, skw, sm = walk(n["children"], p)
+                kw |= own_kw
+                m |= path_m.get(ps, set())
+                v |= path_v.get(ps, set())
+                if n["id"] in started:
+                    skw |= own_kw
+                    sm |= path_m.get(ps, set())
+                dec = collections.Counter(decision.get(x) for x in m)
+                out[n["id"]] = {
+                    "path": ps, "kw": len(kw), "kw_done": len(kw & searched), "videos": len(v),
+                    "channels": len(m), "ch_done": sum(status.get(x) == "已完成" for x in m),
+                    "pass": dec["通过"], "out": dec["淘汰"], "wait": dec["待定"],
+                    "started": bool(skw),
+                    "todo_kw": len(skw - searched),
+                    # 还没抓全、也没有入选/筛掉结论的频道（有结论的不再抓）
+                    "todo_ch": sum(status.get(x) != "已完成" and decision.get(x) not in ("通过", "淘汰") for x in sm),
+                }
+                for a, b in zip(acc, (kw, m, v, skw, sm)):
+                    a |= b
+            return acc
+        walk(self.categories.tree, [])
+        self._stats = (time.time(), out)
+        return out
+
+    def resume_tops(self):
+        """采集过、还没采完的主类别：[(主类别 id, 名字, 统计)]"""
+        stats = self.cat_stats()
+        return [(t["id"], t["name"], stats[t["id"]]) for t in self.categories.tree
+                if t["id"] in stats and stats[t["id"]]["started"]
+                and (stats[t["id"]]["todo_kw"] or stats[t["id"]]["todo_ch"])]
+
+    def started_under(self, top_ids):
+        """这些主类别下，以前勾选采集过的节点"""
+        started = set(self.cp.get("started", []))
+        out = []
+
+        def walk(nodes):
+            for n in nodes:
+                if n["id"] in started:
+                    out.append(n["id"])
+                walk(n["children"])
+        walk([t for t in self.categories.tree if t["id"] in top_ids])
+        return out
+
     @property
     def resumable(self):
-        return bool(self.cp.get("opts")) and not self.cp.get("finished")
+        return bool(self.cp.get("opts")) and bool(self.resume_tops())
 
     def checkpoint_info(self):
         cp = self.cp
-        desc = ""
-        if self.resumable:
-            n_kw = len(self.categories.keyword_map(cp["opts"].get("node_ids", [])))
-            if cp.get("phase") == "展开":
-                ch = cp.get("channel")
-                desc = "关键词已全部搜完，正在展开频道" + (f"（停在「{ch['name']}」第 {ch['page']} 页）" if ch else "")
-            else:
-                s = cp.get("search")
-                desc = f"搜索中：已搜完 {len(cp.get('done_keywords', []))}/{n_kw} 个关键词" + \
-                       (f"，停在「{s['kw']}」第 {s['page']} 页" if s else "")
-        return {"resumable": self.resumable, "resume_desc": desc,
+        s, ch = cp.get("search"), cp.get("channel")
+        desc = "；".join(x for x in (
+            f"关键词「{s['kw']}」停在第 {s['page']} 页" if s else "",
+            f"频道「{ch['name']}」停在第 {ch['page']} 页" if ch else "") if x)
+        tops = self.resume_tops() if cp.get("opts") else []
+        return {"resumable": bool(tops), "resume_desc": desc,
+                "tops": [{"id": i, "name": n, "todo_kw": st["todo_kw"], "todo_ch": st["todo_ch"]} for i, n, st in tops],
                 "next_allowed": cp.get("next_allowed", 0),
                 "auto_at": cp.get("auto_at") if self.auto_timer else None,
                 "started_at": cp.get("started_at")}
@@ -96,24 +187,35 @@ class Job:
                                f"（还要等 {math.ceil(wait / 60)} 分钟）")
         limit = {k: opts[k] for k in ("time_limit_on", "time_limit", "rest_min", "auto_continue") if k in opts}
         if resume:
-            if not self.resumable:
+            # 继续：用上次的抓取设置；可以只选某几个主类别，接着采这些类别里以前勾选过的部分
+            if not self.cp.get("opts"):
                 raise RuntimeError("没有可以继续的采集")
-            self.cp["opts"].update(limit)
-            o = self.cp["opts"]
+            o = {**self.cp["opts"], **limit}
+            if opts.get("top_ids") is not None:
+                ids = self.started_under(set(opts["top_ids"]))
+                if not ids:
+                    raise ValueError("请勾选要继续采集的类别")
+                if set(ids) != set(o.get("node_ids", [])):
+                    o["research"] = False  # 换了类别：重搜只对当初那一轮有效
+                    self.cp["done_keywords"] = []
+                o["node_ids"] = ids
         else:
             o = {k: v for k, v in opts.items() if k != "cookie"}
-            self.cp = {"opts": o, "phase": "搜索", "done_keywords": [], "search": None, "channel": None,
-                       "finished": False, "started_at": time.time()}
+            self.cp["done_keywords"] = []
         kmap = self.categories.keyword_map(o.get("node_ids", []))
         if not kmap:
             raise ValueError("请至少勾选一个类别" if not resume else "上次勾选的类别已经不在类别树里了")
+        self.cp["opts"] = o
+        self.cp["started"] = sorted(set(self.cp.get("started", [])) | set(o["node_ids"]))
+        self.cp.update(finished=False, started_at=time.time())
+        self._stats = None
         self._cancel_auto()
         self.cp.pop("next_allowed", None)
         self._save_cp()
         self.stop_flag.clear()
         self.time_up = self.user_stopped = False
         if resume:
-            self.log("———— 继续上次的采集 ————")
+            self.log("———— 继续采集 ————")
         else:
             self.logs.clear()
         self.thread = threading.Thread(target=self._run, args=(kmap, o, resume), daemon=True)
@@ -167,7 +269,7 @@ class Job:
     def _run(self, kmap, o, resume):
         st = self.state
         cp = self.cp
-        st.update(running=True, phase="搜索", progress="")
+        st.update(running=True, phase="搜索", progress="", category="")
         limit_min = max(1, int(o.get("time_limit") or DEFAULT_RUN_MIN)) if o.get("time_limit_on") else 0
         rest_min = max(MIN_REST_MIN, int(o.get("rest_min") or MIN_REST_MIN))
         timer = None
@@ -190,31 +292,50 @@ class Job:
         pages = max(1, min(50, int(o.get("pages", 2))))
         days = int(o.get("days", 0))
         begin = time.time() - days * 86400 if days > 0 else None
+        tops = [t["name"] for t in self.categories.tree
+                if set(self.started_under({t["id"]})) & set(o.get("node_ids", []))]
+        self.log(f"这次采集的类别：{'、'.join(tops)}")
         found = collections.Counter()  # 本次任务中每个 UP 主被搜到的次数
         names = {}
         try:
-            done_kw = set(cp["done_keywords"])
-            if cp["phase"] == "展开":
-                self.log("关键词上次已经全部搜完，直接继续展开频道")
+            searched = self.store.searched()
+            run_done = set(cp.get("done_keywords", []))  # 这一轮已经搜完的（重搜时用）
+            todo, skipped = [], 0
+            for kw, paths in kmap.items():
+                if kw in run_done:
+                    continue
+                old = [p for p in paths if (kw, p) in searched]
+                if old and not o.get("research"):
+                    # 以前搜过：不再重搜。同一个关键词新加到了别的类别下，把以前的结果直接记过去
+                    new = [p for p in paths if p not in old]
+                    for p in new:
+                        n = self.store.copy_hits(kw, old[0], p)
+                        self.store.mark_searched(kw, [p])
+                        self.log(f"「{kw}」以前在「{old[0]}」下搜过，结果直接记到「{p}」（{n} 个视频），不用再搜")
+                    skipped += not new
+                    continue
+                todo.append((kw, paths))
+            if skipped:
+                self.log(f"{skipped} 个关键词以前搜过，这次不再重搜（要重搜，勾上「重新搜索搜过的关键词」）")
+            if not todo:
+                self.log("这次选的类别，关键词都已经搜过了，直接展开频道")
             else:
-                if done_kw or cp.get("search"):
-                    s = cp.get("search")
-                    self.log(f"继续搜索：已搜完 {len(done_kw)}/{len(kmap)} 个关键词" +
-                             (f"，从「{s['kw']}」第 {s['page']} 页接着搜" if s else ""))
+                s = cp.get("search")
+                if s and any(kw == s["kw"] for kw, _ in todo):
+                    self.log(f"还有 {len(todo)} 个关键词要搜，从「{s['kw']}」第 {s['page']} 页接着搜")
                 else:
-                    self.log(f"开始：{len(kmap)} 个关键词，每个最多 {pages} 页（每页 20 条）")
-                for i, (kw, paths) in enumerate(kmap.items(), 1):
+                    self.log(f"要搜 {len(todo)} 个关键词，每个最多 {pages} 页（每页 20 条）")
+                for i, (kw, paths) in enumerate(todo, 1):
                     if self.stop_flag.is_set():
                         break
-                    if kw in done_kw:
-                        continue
                     s = cp.get("search")
                     first = s["page"] if s and s["kw"] == kw else 1
                     got, page = 0, first
+                    st["category"] = paths[0]
                     for page in range(first, pages + 1):
                         if self.stop_flag.is_set():
                             break
-                        st["progress"] = f"关键词 {i}/{len(kmap)}「{kw}」第 {page} 页"
+                        st["progress"] = f"「{paths[0]}」关键词 {i}/{len(todo)}「{kw}」第 {page} 页"
                         try:
                             vids, num_pages = client.search_videos(
                                 kw, page, order=o.get("order", "totalrank"),
@@ -242,14 +363,12 @@ class Job:
                         if got:
                             self.log(f"「{kw}」→ 已取 {got} 个视频，停在第 {cp['search']['page']} 页")
                         break
-                    cp["done_keywords"].append(kw)
+                    cp.setdefault("done_keywords", []).append(kw)
                     cp["search"] = None
+                    self.store.mark_searched(kw, paths)
                     self._save_cp()
-                    self.log(f"[{len(cp['done_keywords'])}/{len(kmap)}]「{kw}」→ {got} 个视频（类别：{'；'.join(paths)}）")
-
+                    self.log(f"[{i}/{len(todo)}]「{kw}」→ {got} 个视频（类别：{'；'.join(paths)}）")
                 if not self.stop_flag.is_set():
-                    cp["phase"] = "展开"
-                    self._save_cp()
                     self.log(f"搜索阶段完成" + (f"，这次搜到 {len(found)} 个 UP 主" if found else ""))
 
             if not self.stop_flag.is_set():
@@ -271,7 +390,8 @@ class Job:
                              f"没抓全的 {s['未抓全']} 个不参加筛选，下次采集会继续展开")
                 except Exception as e:
                     self.log(f"自动筛选失败：{e!r}")
-            st["progress"] = ""
+            st["progress"] = st["category"] = ""
+            self._stats = None
             if limit_min:
                 cp["next_allowed"] = time.time() + rest_min * MINUTE
             if cp.get("finished"):
@@ -293,13 +413,19 @@ class Job:
         return r["n"], r["done"] or 0
 
     def _pending_in(self, paths):
-        """以前搜到、属于这次所选类别、但还没抓全的频道：{mid: 被搜到次数}"""
+        """以前搜到、属于这次所选类别、但还没抓全的频道：{mid: (被搜到次数, 名字, 所属类别)}"""
         conds = " OR ".join(["h.category = ? OR h.category LIKE ?"] * len(paths))
         args = [x for p in paths for x in (p, p + " > %")]
-        rows = self.store.q(f"""SELECT v.mid, c.name, COUNT(DISTINCT h.bvid) n
+        rows = self.store.q(f"""SELECT v.mid, c.name, h.category, COUNT(DISTINCT h.bvid) n
                                 FROM hits h JOIN videos v ON v.bvid = h.bvid JOIN channels c ON c.mid = v.mid
-                                WHERE ({conds}) AND c.status IS NOT '已完成' GROUP BY v.mid""", args)
-        return {r["mid"]: (r["n"], r["name"]) for r in rows}
+                                WHERE ({conds}) AND c.status IS NOT '已完成' GROUP BY v.mid, h.category""", args)
+        out = {}
+        for r in rows:  # 频道属于命中最多的那个类别
+            n, name, cat, best = out.get(r["mid"], (0, r["name"], r["category"], 0))
+            if r["n"] > best:
+                cat, best = r["category"], r["n"]
+            out[r["mid"]] = (n + r["n"], name, cat, best)
+        return {m: (n, name, cat) for m, (n, name, cat, _) in out.items()}
 
     def _check_res(self, client, mid, tag):
         """抽查频道最新几个视频的清晰度（只在筛选规则要求时）"""
@@ -335,9 +461,13 @@ class Job:
         for m in older:
             names.setdefault(m, pending[m][1])
         counts = collections.Counter(found)
-        for m, (n, _) in pending.items():
+        for m, (n, *_) in pending.items():
             counts[m] = max(counts[m], n)
         mids = [m for m, _ in counts.most_common()]
+        # 按类别树的顺序一个主类别一个主类别地展开（同一类别里被搜到次数多的优先）
+        order = {t["name"]: i for i, t in enumerate(self.categories.tree)}
+        cat_of = lambda m: pending[m][2] if m in pending else ""
+        mids.sort(key=lambda m: order.get(cat_of(m).split(" > ")[0], len(order)))
         if found and older:
             self.log(f"另有 {len(older)} 个以前搜到、还没抓全的频道，这次一起展开")
         if skip_done:
@@ -366,12 +496,19 @@ class Job:
         self.log(f"开始展开 {len(mids)} 个频道，每个频道视频多于 {max_v} 个的只取最新的 {max_v} 个（取到就算抓全）")
 
         result = collections.Counter()
+        top = None
         for i, mid in enumerate(mids, 1):
             if self.stop_flag.is_set():
                 break
             name = names.get(mid, str(mid))
+            cat = cat_of(mid)
+            if cat.split(" > ")[0] != top:
+                top = cat.split(" > ")[0]
+                n_top = sum(cat_of(m).split(" > ")[0] == top for m in mids)
+                self.log(f"———— 展开「{top or '其他'}」的频道（{n_top} 个）————")
+            st["category"] = cat
             tag = f"[{i}/{len(mids)}]「{name}」"
-            st["progress"] = f"频道 {i}/{len(mids)}「{name}」"
+            st["progress"] = f"「{cat}」频道 {i}/{len(mids)}「{name}」"
             fetched, total, page, err = 0, 0, 1, None
             if ch_cp and ch_cp["mid"] == mid:
                 fetched, page = ch_cp["fetched"], ch_cp["page"]
@@ -391,7 +528,7 @@ class Job:
                     break
                 self.store.save_videos(vids)
                 fetched += len(vids)
-                st["progress"] = f"频道 {i}/{len(mids)}「{name}」{fetched}/{total}"
+                st["progress"] = f"「{cat}」频道 {i}/{len(mids)}「{name}」{fetched}/{total}"
                 if (max_v and fetched >= max_v) or page >= math.ceil(total / 50):
                     break
                 page += 1
